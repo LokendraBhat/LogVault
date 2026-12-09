@@ -20,6 +20,8 @@
 - 🐳 Final Docker image built on `scratch` — ~9.21 MB, zero OS overhead
 - 🛡️ Path traversal blocked, logs mounted read-only, `HttpOnly` session cookies
 - 💚 `/health` endpoint always public for container orchestrators
+- 🤖 Built-in **MCP server** (`/mcp`) so AI assistants can list, tail, and search logs
+- 🔌 Read-only **JSON API** (`/api/files`, `/api/read`, `/api/search`) with bearer-token auth
 
 ---
 
@@ -74,10 +76,108 @@ Click **≡ View** on any log file to open the full file viewer:
 
 Click **⊞ Tail** to open the real-time log tail:
 
-- Streams new lines via Server-Sent Events as they are written
+- Opens with the last 200 lines for context, then streams new lines via Server-Sent Events
+- Only complete lines are sent — half-written lines are held until their newline arrives
+- Follows log rotation (rename + new file) and truncation (`copytruncate`), with a marker in the view
+- Auto-reconnects and resumes from the exact byte offset, so no lines are lost during a disconnect
+- New lines are batched into one event per poll, keeping high-volume logs cheap to stream
+- Heartbeat every 15s keeps reverse proxies (nginx `proxy_read_timeout`) from dropping idle streams
 - **Filter** input in the toolbar — matching lines are highlighted, non-matching lines are dimmed
-- **↺ Clear** button to reset the stream and start fresh
-- Auto-reconnects on disconnect
+- **↺ Clear** button clears the view and keeps following from the current position
+
+---
+
+## AI Access (MCP Server)
+
+LogVault includes a built-in [Model Context Protocol](https://modelcontextprotocol.io) server at `/mcp`
+(Streamable HTTP transport), so AI assistants like Claude Code, Claude Desktop, or Cursor can
+browse and investigate your logs directly. It is read-only and bounded to `/app/logs`.
+
+### 1. Set a token
+
+```yaml
+environment:
+  API_TOKEN: "<output of: openssl rand -hex 32>"
+```
+
+### 2. Connect your AI client
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http logvault https://your-host/logvault/mcp \
+  --header "Authorization: Bearer <API_TOKEN>"
+```
+
+**Other MCP clients** (JSON config — exact key names vary slightly per client)
+
+```json
+{
+  "mcpServers": {
+    "logvault": {
+      "type": "http",
+      "url": "https://your-host/logvault/mcp",
+      "headers": { "Authorization": "Bearer <API_TOKEN>" }
+    }
+  }
+}
+```
+
+Then just ask: *"Check the api logs for errors in the last hour"* or *"Why is nginx returning 502s?"*
+
+### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_logs` | List folders/files (optionally recursive) with size and modified time; `time_range=true` adds each file's first/last log timestamp |
+| `read_log` | Tail the last N lines, read a **time window** (`from` / `to`), or page by line with `offset` / `limit` (max 2000 lines per call, continue with `cursor`) |
+| `search_logs` | grep a file or whole folder — keyword or regex, case-insensitive by default, optional context lines, filename glob, and time window |
+
+Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context.
+
+### Time ranges
+
+Ask for *"this morning's api log"* and the AI can call `read_log(path="api/app.log", from="06:00", to="12:00")`
+instead of only seeing the latest lines.
+
+- `from` (inclusive) / `to` (exclusive) accept `06:00` (today), `2026-12-10 06:00`, RFC 3339, `today`, `yesterday`, `-2h`, `30m ago`
+- Timestamps are detected automatically: ISO 8601 / `2026-12-10 06:00:01` (Laravel, Python, Go, JSON logs),
+  syslog `Dec 10 06:00:01`, and nginx/Apache `[10/Dec/2026:06:00:01 +0000]`
+- Lines without a timestamp (stack traces) stay with the entry above them
+- On plain files the start time is found by binary search, so a window deep inside a multi-GB file is instant
+- Times without a zone use the container timezone — set `TZ` (e.g. `Asia/Kathmandu`) to match your logs
+
+### Rotated & compressed logs
+
+Gzipped files (`app.log.2.gz`) are decompressed transparently by all tools. If a window isn't in `app.log`,
+the response says so and `list_logs` with `time_range=true` shows which rotated file covers it.
+
+---
+
+## JSON API
+
+The same functionality as plain HTTP endpoints, for scripts and dashboards. Send
+`Authorization: Bearer <API_TOKEN>` (a logged-in browser session also works).
+
+| Endpoint | Query params |
+| --- | --- |
+| `GET /api/files` | `path`, `recursive`, `time_range` |
+| `GET /api/read` | `path` (required), `tail`, `offset`, `limit`, `from`, `to`, `cursor` |
+| `GET /api/search` | `q` (required), `path`, `regex`, `case_sensitive`, `context`, `limit`, `glob`, `from`, `to` |
+
+```bash
+TOKEN=...; HOST=http://localhost:8080
+curl -H "Authorization: Bearer $TOKEN" "$HOST/api/files?recursive=true"
+curl -H "Authorization: Bearer $TOKEN" "$HOST/api/read?path=api/app.log&tail=100"
+curl -H "Authorization: Bearer $TOKEN" "$HOST/api/search?q=timeout|refused&regex=true&context=2"
+curl -H "Authorization: Bearer $TOKEN" "$HOST/api/read?path=api/app.log&from=06:00&to=12:00"
+```
+
+| Auth setup | API / MCP access |
+| --- | --- |
+| `API_TOKEN` set | Bearer token (or logged-in session) required |
+| No `API_TOKEN`, login enabled | Logged-in browser session only |
+| No `API_TOKEN`, no login | Open — same as the UI |
 
 ---
 
@@ -138,8 +238,12 @@ All endpoints are prefixed with `BASE_PATH` when set (e.g. `/logvault/browse/`).
 | `GET /browse/<path>` | Browse a subdirectory |
 | `GET /view/<path>` | View full file content with search |
 | `GET /tail/<path>` | Live tail viewer page |
-| `GET /tail-stream/<path>` | SSE stream endpoint (used by tail page) |
+| `GET /tail-stream/<path>` | SSE stream (used by tail page). `?n=` backlog lines (default 200, max 2000); resumes via `Last-Event-ID` or `?since=<byte offset>` |
 | `GET /download/<path>` | Download a log file |
+| `GET /api/files` | JSON directory listing (API auth) |
+| `GET /api/read` | JSON read / tail of a file (API auth) |
+| `GET /api/search` | JSON keyword / regex search (API auth) |
+| `POST /mcp` | MCP server endpoint for AI assistants (API auth) |
 | `GET /health` | JSON health check — always public |
 | `GET /logo` | Serves the `LOGO_PATH` file — always public |
 | `GET /login` | Login page (only when auth is enabled) |
@@ -162,6 +266,9 @@ All configuration is via environment variables — no config files needed.
 | `SESSION_TTL_HOURS` | `8` | Session lifetime in hours before requiring re-login. |
 | `MAX_LOGIN_ATTEMPTS` | `5` | Failed login attempts (global, not per-IP/user) before login is blocked entirely. |
 | `LOGIN_LOCKOUT_HOURS` | `24` | How long login stays blocked after hitting `MAX_LOGIN_ATTEMPTS`. Resets on restart. |
+| `API_TOKEN` | _(unset)_ | Bearer token for `/api/*` and `/mcp`. See [AI Access](#ai-access-mcp-server). |
+| `TZ` | `UTC` | Timezone for log timestamps without a zone and for `from`/`to` like `06:00`. Zone data is built in. |
+| `LOGS_DIR` | `/app/logs` | Log root directory. Only needed when running the binary outside Docker. |
 
 ---
 
@@ -197,5 +304,7 @@ This makes each service appear as a top-level folder in the browser.
 - No shell or OS utilities inside the final image — minimal attack surface
 - Session tokens are 16-byte cryptographically random hex strings
 - Session cookie is `HttpOnly` and `SameSite=Lax`
+- API token compared in constant time; `/mcp` rejects cross-origin browser requests (DNS-rebinding guard)
+- API and MCP are strictly read-only; symlinks escaping the logs root are rejected
 
 ---

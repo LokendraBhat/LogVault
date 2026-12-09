@@ -37,6 +37,16 @@ services:
       # Global counter (not per-IP/user) — resets on container restart.
       MAX_LOGIN_ATTEMPTS: 5
       LOGIN_LOCKOUT_HOURS: 12
+
+      # ── Optional: JSON API + MCP server for AI assistants ─────────────
+      # Bearer token for /api/* and /mcp. Generate one: openssl rand -hex 32
+      # Unset + auth enabled → API only works with a logged-in browser session.
+      # Unset + auth disabled → API/MCP is open, like the UI.
+      #API_TOKEN: "change-me"
+
+      # ── Optional: timezone of your log timestamps (default UTC) ──────
+      # Used when log lines have no zone and for times like from="06:00".
+      #TZ: "Asia/Kathmandu"
     restart: unless-stopped
     healthcheck:
       # scratch image has no shell/wget — binary checks its own /health
