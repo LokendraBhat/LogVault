@@ -423,14 +423,33 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       }
     }
 
-    function startStream() {
+    const BACKLOG = 200;   // lines replayed when the page opens
+    let lastId = null;     // byte offset of the last line received (SSE id)
+
+    function startStream(params) {
       if (es) es.close();
-      es = new EventSource(streamURL);
+      es = new EventSource(streamURL + params);
       es.onopen = () => setStatus(true);
-      es.onmessage = (e) => appendLine(e.data);
+      // One event carries every new line since the last poll.
+      es.onmessage = (e) => {
+        lastId = e.lastEventId;
+        const lines = e.data.split('\n');
+        for (let i = 0; i < lines.length; i++) appendLine(lines[i]);
+      };
+      es.addEventListener('ready', (e) => { lastId = e.lastEventId; });
+      es.addEventListener('rotated', (e) => {
+        lastId = e.lastEventId;
+        appendLine('──── log file ' + e.data + ' — following new content ────');
+      });
+      // EventSource retries by itself (resuming via Last-Event-ID); only
+      // rebuild it if the browser gave up, resuming from the last offset.
       es.onerror = () => {
         setStatus(false);
-        setTimeout(() => { if (es.readyState === EventSource.CLOSED) startStream(); }, 2000);
+        setTimeout(() => {
+          if (es.readyState === EventSource.CLOSED) {
+            startStream(lastId !== null ? '?since=' + encodeURIComponent(lastId) : '?n=' + BACKLOG);
+          }
+        }, 2000);
       };
     }
 
@@ -443,7 +462,8 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       matchBadge.textContent = '';
       emptyMsg.style.display = '';
       autoScroll = true;
-      startStream();
+      // Continue from where we are, without replaying history.
+      startStream(lastId !== null ? '?since=' + encodeURIComponent(lastId) : '?n=0');
     }
 
     let searchTimer;
@@ -464,7 +484,7 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       }, 150);
     });
 
-    startStream();
+    startStream('?n=' + BACKLOG);
   </script>
 </body>
 </html>`))

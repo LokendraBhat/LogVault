@@ -129,7 +129,7 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 
 	data := ViewPageData{
 		FileName:     filepath.Base(name),
-		FilePath:     "/app/logs/" + name,
+		FilePath:     logsDir + "/" + name,
 		ContentJSON:  template.JS(contentJSON),
 		LineCount:    lineCount,
 		Truncated:    truncated,
