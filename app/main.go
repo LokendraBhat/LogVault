@@ -7,11 +7,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // lets TZ work in the scratch image (no /usr/share/zoneinfo)
 )
 
 // ── Constants & globals ───────────────────────────────────────────────────────
 
-const logsDir = "/app/logs"
+// logsDir is the root served by LogVault; LOGS_DIR overrides it (e.g. for local dev).
+var logsDir = "/app/logs"
 
 // basePath is the URL prefix (e.g. "/logvault"). Always no trailing slash.
 var basePath string
@@ -51,6 +53,7 @@ func main() {
 	}
 
 	port := getEnv("PORT", "8080")
+	logsDir = getEnv("LOGS_DIR", logsDir)
 
 	// Normalise BASE_PATH: always no trailing slash, must start with / if set.
 	bp := os.Getenv("BASE_PATH")
@@ -88,6 +91,16 @@ func main() {
 		fmt.Println("Auth enabled — login page active")
 	} else {
 		fmt.Println("Auth disabled — set AUTH_USER and AUTH_PASSWORD to enable")
+	}
+
+	apiToken = os.Getenv("API_TOKEN")
+	switch {
+	case apiToken != "":
+		fmt.Println("API/MCP enabled — bearer token required (API_TOKEN)")
+	case auth.enabled:
+		fmt.Println("API/MCP enabled — browser session only; set API_TOKEN for AI/script access")
+	default:
+		fmt.Println("API/MCP enabled — no auth (set API_TOKEN to require a bearer token)")
 	}
 
 	if v := os.Getenv("MAX_LOGIN_ATTEMPTS"); v != "" {
@@ -135,6 +148,10 @@ func main() {
 	mux.HandleFunc(p("/tail/"), requireAuth(tailPageHandler))
 	mux.HandleFunc(p("/tail-stream/"), requireAuth(tailStreamHandler))
 	mux.HandleFunc(p("/view/"), requireAuth(viewHandler))
+	mux.HandleFunc(p("/api/files"), requireAPIAuth(apiFilesHandler))
+	mux.HandleFunc(p("/api/read"), requireAPIAuth(apiReadHandler))
+	mux.HandleFunc(p("/api/search"), requireAPIAuth(apiSearchHandler))
+	mux.HandleFunc(p("/mcp"), requireAPIAuth(mcpHandler))
 	mux.HandleFunc(p("/health"), healthHandler)
 	mux.HandleFunc(p("/logo"), logoHandler)
 

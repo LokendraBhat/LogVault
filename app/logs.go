@@ -1,0 +1,780 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// ── Shared log access (used by the JSON API and the MCP server) ──────────────
+//
+// Everything here is read-only and confined to logsDir. Results are bounded so
+// a single call can't stream gigabytes back to a client (or an AI's context).
+// Gzipped files (rotated logs like app.log.1.gz) are decompressed transparently.
+
+const (
+	maxReadLines      = 2000      // hard cap on lines per read call
+	defaultReadLines  = 200       // lines returned when no limit is given
+	maxLineBytes      = 4096      // longer lines are truncated in results
+	maxScanLineBytes  = 1 << 20   // longer lines are cut while scanning
+	tailWindowBytes   = 16 << 20  // tail reads at most the last 16 MB
+	maxSearchMatches  = 500       // hard cap on matches per search
+	defaultMatches    = 100       // matches returned when no limit is given
+	maxSearchFiles    = 2000      // files visited per directory search
+	maxContextLines   = 10        // context lines around each match
+	maxListEntries    = 5000      // entries returned by a recursive list
+	maxTimeSpanFiles  = 500       // files given first/last times in a listing
+	lineCountLimit    = 256 << 20 // after a seek, line numbers are counted up to here
+	timeDetectBytes   = 64 << 10  // sample used to detect a file's timestamp format
+	timeProbeBytes    = 256 << 10 // window read per binary-search probe
+	errPathOutsideMsg = "path is outside the logs directory"
+)
+
+var (
+	errOutside  = errors.New(errPathOutsideMsg)
+	errNotFound = errors.New("path not found")
+	errIsDir    = errors.New("path is a directory, not a file")
+)
+
+const tsLayout = "2006-01-02T15:04:05Z07:00"
+
+// resolveLogPath maps a client-supplied relative path ("api/app.log", "/api",
+// "") to an absolute path inside logsDir, rejecting traversal attempts.
+// Symlinks inside logsDir are followed and re-checked.
+func resolveLogPath(rel string) (string, error) {
+	rel = strings.Trim(strings.TrimPrefix(rel, logsDir), "/")
+	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(rel)))
+	base := filepath.Clean(logsDir)
+	if fp != base && !strings.HasPrefix(fp, base+string(os.PathSeparator)) {
+		return "", errOutside
+	}
+	if real, err := filepath.EvalSymlinks(fp); err == nil {
+		realBase, _ := filepath.EvalSymlinks(base)
+		if realBase == "" {
+			realBase = base
+		}
+		if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
+			return "", errOutside
+		}
+	}
+	return fp, nil
+}
+
+// relLogPath is the inverse of resolveLogPath: absolute → path relative to logsDir.
+func relLogPath(abs string) string {
+	r, err := filepath.Rel(logsDir, abs)
+	if err != nil || r == "." {
+		return ""
+	}
+	return filepath.ToSlash(r)
+}
+
+// ── Log file handle ──────────────────────────────────────────────────────────
+
+type logFile struct {
+	path string
+	info fs.FileInfo
+	f    *os.File
+	gz   bool
+	zr   *gzip.Reader
+}
+
+func openLog(fp string) (*logFile, error) {
+	fi, err := os.Stat(fp)
+	if err != nil {
+		return nil, errNotFound
+	}
+	if fi.IsDir() {
+		return nil, errIsDir
+	}
+	f, err := os.Open(fp)
+	if err != nil {
+		return nil, err
+	}
+	var magic [2]byte
+	n, _ := f.ReadAt(magic[:], 0)
+	return &logFile{path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
+}
+
+func (lf *logFile) Close() {
+	if lf.zr != nil {
+		lf.zr.Close()
+	}
+	lf.f.Close()
+}
+
+// reader returns a reader over the (uncompressed) content from byte `start`.
+// Gzip streams can't seek, so for them start must be 0.
+func (lf *logFile) reader(start int64) (*bufio.Reader, error) {
+	size := lf.info.Size()
+	if !lf.gz {
+		return bufio.NewReaderSize(io.NewSectionReader(lf.f, start, size-start), 64<<10), nil
+	}
+	zr, err := gzip.NewReader(io.NewSectionReader(lf.f, 0, size))
+	if err != nil {
+		return nil, errors.New("cannot read gzip file: " + err.Error())
+	}
+	lf.zr = zr
+	return bufio.NewReaderSize(zr, 64<<10), nil
+}
+
+// sample returns up to n bytes from the start of the (uncompressed) content.
+func (lf *logFile) sample(n int) []byte {
+	var r io.Reader = io.NewSectionReader(lf.f, 0, lf.info.Size())
+	if lf.gz {
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil
+		}
+		defer zr.Close()
+		r = zr
+	}
+	buf := make([]byte, n)
+	k, _ := io.ReadFull(r, buf)
+	return buf[:k]
+}
+
+func (lf *logFile) detectFormat() (tsParser, error) {
+	return detectFormat(lf.sample(timeDetectBytes))
+}
+
+// countLines counts newlines in the first `upto` bytes (plain files only).
+func (lf *logFile) countLines(upto int64) int {
+	buf := make([]byte, 1<<20)
+	n := 0
+	for off := int64(0); off < upto; {
+		chunk := buf[:min(int64(len(buf)), upto-off)]
+		k, err := lf.f.ReadAt(chunk, off)
+		n += bytes.Count(chunk[:k], []byte{'\n'})
+		off += int64(k)
+		if err != nil {
+			break
+		}
+	}
+	return n
+}
+
+// firstTimeAfter finds the first timestamped line starting after byte pos
+// (or at 0) within one probe window. Returns its timestamp and offset.
+func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.Time, int64, bool) {
+	k, _ := lf.f.ReadAt(buf, pos)
+	data := buf[:k]
+	i := 0
+	if pos > 0 {
+		j := bytes.IndexByte(data, '\n')
+		if j < 0 {
+			return time.Time{}, 0, false
+		}
+		i = j + 1
+	}
+	for i < len(data) {
+		end := bytes.IndexByte(data[i:], '\n')
+		if end < 0 {
+			break
+		}
+		if ts, ok := parse(data[i : i+end]); ok {
+			return ts, pos + int64(i), true
+		}
+		i += end + 1
+	}
+	return time.Time{}, 0, false
+}
+
+// seekTime binary-searches a plain (time-ordered) file for a line start at or
+// shortly before the first entry at/after `from`. Scanning from the returned
+// offset with a time filter yields the exact range.
+func (lf *logFile) seekTime(parse tsParser, from time.Time) int64 {
+	lo, hi := int64(0), lf.info.Size()
+	buf := make([]byte, timeProbeBytes)
+	for hi-lo > 64<<10 {
+		mid := lo + (hi-lo)/2
+		ts, at, ok := lf.firstTimeAfter(buf, mid, parse)
+		if ok && ts.Before(from) && at > lo {
+			lo = at // everything before this line is earlier than from
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// timeSpan returns the first and (for plain files) last timestamp in the file.
+func (lf *logFile) timeSpan(parse tsParser) (first, last time.Time) {
+	for _, l := range bytes.Split(lf.sample(timeDetectBytes), []byte{'\n'}) {
+		if ts, ok := parse(l); ok {
+			first = ts
+			break
+		}
+	}
+	if lf.gz {
+		return first, time.Time{}
+	}
+	size := lf.info.Size()
+	start := max(size-timeDetectBytes, 0)
+	buf := make([]byte, size-start)
+	k, _ := lf.f.ReadAt(buf, start)
+	lines := bytes.Split(buf[:k], []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		if ts, ok := parse(lines[i]); ok {
+			return first, ts
+		}
+	}
+	return first, time.Time{}
+}
+
+// ── Line scanner ─────────────────────────────────────────────────────────────
+
+// lineScanner yields lines with their byte offset and line number, optionally
+// restricted to a time range. Lines without a timestamp (stack traces,
+// continuation lines) belong to the timestamped entry above them.
+type lineScanner struct {
+	r       *bufio.Reader
+	buf     []byte
+	off     int64 // uncompressed offset of the next line
+	n       int   // number of the next line; 0 = unknown
+	parse   tsParser
+	tr      timeRange
+	inRange bool
+	pastTo  bool // stopped because an entry at/after tr.to was reached
+	err     error
+
+	text    []byte // current line; valid until the next call
+	lineOff int64
+	lineN   int
+}
+
+func newLineScanner(r *bufio.Reader, start int64, startLine int, parse tsParser, tr timeRange, resumed bool) *lineScanner {
+	return &lineScanner{
+		r: r, off: start, n: startLine, parse: parse, tr: tr,
+		inRange: parse == nil || tr.from.IsZero() || resumed,
+	}
+}
+
+// readLine reads one line (without its newline) into s.buf, cutting it at
+// maxScanLineBytes. Returns the bytes consumed; 0 means end of input.
+func (s *lineScanner) readLine() int64 {
+	s.buf = s.buf[:0]
+	var consumed int64
+	for {
+		chunk, err := s.r.ReadSlice('\n')
+		consumed += int64(len(chunk))
+		if room := maxScanLineBytes - len(s.buf); room > 0 {
+			s.buf = append(s.buf, chunk[:min(len(chunk), room)]...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			s.err = err
+		}
+		s.buf = bytes.TrimRight(s.buf, "\r\n")
+		return consumed
+	}
+}
+
+func (s *lineScanner) next() bool {
+	for {
+		k := s.readLine()
+		if k == 0 {
+			return false
+		}
+		s.text, s.lineOff, s.lineN = s.buf, s.off, s.n
+		s.off += k
+		if s.n > 0 {
+			s.n++
+		}
+		if s.parse != nil {
+			if ts, ok := s.parse(s.text); ok {
+				if !s.tr.to.IsZero() && !ts.Before(s.tr.to) {
+					s.pastTo = true
+					return false
+				}
+				s.inRange = s.tr.from.IsZero() || !ts.Before(s.tr.from)
+			}
+		}
+		if s.inRange {
+			return true
+		}
+	}
+}
+
+// openScanner opens a file positioned for reading, using a binary search to
+// jump to tr.from on plain files. cursor > 0 resumes at that byte offset.
+func openScanner(lf *logFile, parse tsParser, tr timeRange, cursor int64) (*lineScanner, error) {
+	start := int64(0)
+	if !lf.gz {
+		switch {
+		case cursor > 0:
+			if cursor > lf.info.Size() {
+				return nil, errors.New("cursor is past the end of the file (was it rotated or truncated?)")
+			}
+			start = cursor
+		case parse != nil && !tr.from.IsZero():
+			start = lf.seekTime(parse, tr.from)
+		}
+	}
+	r, err := lf.reader(start)
+	if err != nil {
+		return nil, err
+	}
+	startLine := 1
+	if start > 0 {
+		startLine = 0 // unknown unless cheap to count
+		if start <= lineCountLimit {
+			startLine = lf.countLines(start) + 1
+		}
+	}
+	// gzip can't seek: callers skip lines before cursor themselves (lineOff < cursor).
+	return newLineScanner(r, start, startLine, parse, tr, cursor > 0), nil
+}
+
+// ── Listing ──────────────────────────────────────────────────────────────────
+
+type APIEntry struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	Type       string `json:"type"` // "file" or "dir"
+	Size       int64  `json:"size,omitempty"`
+	Modified   string `json:"modified"`
+	Compressed bool   `json:"compressed,omitempty"`
+	FirstTime  string `json:"first_time,omitempty"` // first log timestamp (time_range=true)
+	LastTime   string `json:"last_time,omitempty"`  // last log timestamp (plain files only)
+}
+
+type ListResult struct {
+	Path      string     `json:"path"`
+	Entries   []APIEntry `json:"entries"`
+	Truncated bool       `json:"truncated,omitempty"`
+}
+
+// listLogs lists a directory. With recursive=true it walks the whole subtree
+// and returns files only. With withTimes=true each file gets the timestamps of
+// its first and last log line, to find which (rotated) file covers a period.
+func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
+	dir, err := resolveLogPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return nil, errNotFound
+	}
+	if !fi.IsDir() {
+		return nil, errors.New("path is a file, not a directory")
+	}
+
+	res := &ListResult{Path: relLogPath(dir), Entries: []APIEntry{}}
+	timed := 0
+	add := func(abs string, info fs.FileInfo) {
+		e := APIEntry{
+			Path:     relLogPath(abs),
+			Name:     info.Name(),
+			Type:     "file",
+			Modified: info.ModTime().Format(tsLayout),
+		}
+		if info.IsDir() {
+			e.Type = "dir"
+		} else {
+			e.Size = info.Size()
+			e.Compressed = strings.HasSuffix(info.Name(), ".gz")
+			if withTimes && timed < maxTimeSpanFiles {
+				timed++
+				if lf, err := openLog(abs); err == nil {
+					if parse, err := lf.detectFormat(); err == nil {
+						first, last := lf.timeSpan(parse)
+						if !first.IsZero() {
+							e.FirstTime = first.Format(tsLayout)
+						}
+						if !last.IsZero() {
+							e.LastTime = last.Format(tsLayout)
+						}
+					}
+					lf.Close()
+				}
+			}
+		}
+		res.Entries = append(res.Entries, e)
+	}
+
+	if !recursive {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range entries {
+			if info, err := d.Info(); err == nil {
+				add(filepath.Join(dir, d.Name()), info)
+			}
+		}
+		return res, nil
+	}
+
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if len(res.Entries) >= maxListEntries {
+			res.Truncated = true
+			return filepath.SkipAll
+		}
+		if info, err := d.Info(); err == nil {
+			add(path, info)
+		}
+		return nil
+	})
+	return res, nil
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+type LogLine struct {
+	N    int    `json:"n"` // 1-based line number (0 when unknown, e.g. deep inside a huge file)
+	Text string `json:"text"`
+}
+
+type ReadResult struct {
+	Path       string     `json:"path"`
+	Size       int64      `json:"size"`
+	Modified   string     `json:"modified"`
+	Compressed bool       `json:"compressed,omitempty"`
+	Range      *RangeView `json:"range,omitempty"`
+	StartLine  int        `json:"start_line,omitempty"`
+	Lines      []LogLine  `json:"lines"`
+	TotalLines int        `json:"total_lines,omitempty"` // set when the whole file was scanned
+	HasMore    bool       `json:"has_more"`              // more lines follow the returned ones
+	NextCursor int64      `json:"next_cursor,omitempty"` // pass as cursor to continue
+	FileFirst  string     `json:"file_first_time,omitempty"`
+	FileLast   string     `json:"file_last_time,omitempty"`
+	Note       string     `json:"note,omitempty"`
+}
+
+type ReadOptions struct {
+	Offset   int    // 1-based first line (line mode)
+	Limit    int    // lines per call
+	Tail     int    // last N lines (of the file, or of the time range)
+	From, To string // time range: [from, to)
+	Cursor   int64  // resume at this byte offset (from next_cursor)
+}
+
+func clampLimit(limit, def, max int) int {
+	if limit <= 0 {
+		return def
+	}
+	if limit > max {
+		return max
+	}
+	return limit
+}
+
+func trimLine(b []byte) string {
+	if len(b) > maxLineBytes {
+		return string(b[:maxLineBytes]) + " …[truncated]"
+	}
+	return string(b)
+}
+
+// readLog returns lines from a file:
+//   - tail > 0: the last N lines (of the file, or of the from/to range)
+//   - from/to:  entries in that time range, limit per call, continue via cursor
+//   - otherwise `limit` lines starting at 1-based line `offset`
+func readLog(rel string, o ReadOptions) (*ReadResult, error) {
+	fp, err := resolveLogPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	lf, err := openLog(fp)
+	if err != nil {
+		return nil, err
+	}
+	defer lf.Close()
+
+	res := &ReadResult{
+		Path:       relLogPath(fp),
+		Size:       lf.info.Size(),
+		Modified:   lf.info.ModTime().Format(tsLayout),
+		Compressed: lf.gz,
+		Lines:      []LogLine{},
+	}
+
+	tr, err := parseTimeRange(o.From, o.To, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	var parse tsParser
+	if tr.active() {
+		if parse, err = lf.detectFormat(); err != nil {
+			return nil, err
+		}
+		res.Range = tr.view()
+	}
+
+	// Plain tail without a time range: only read the end of big files.
+	if o.Tail > 0 && parse == nil && !lf.gz && lf.info.Size() > tailWindowBytes && o.Cursor == 0 {
+		o.Cursor = lf.info.Size() - tailWindowBytes
+		res.Note = "file larger than 16 MB: tail read from the last 16 MB"
+	}
+
+	sc, err := openScanner(lf, parse, tr, o.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	if res.Note != "" {
+		sc.off += sc.readLine() // drop the partial line we seeked into
+		if sc.n > 0 {
+			sc.n++
+		}
+	}
+	skipBefore := int64(0)
+	if lf.gz {
+		skipBefore = o.Cursor
+	}
+
+	if o.Tail > 0 {
+		tail := clampLimit(o.Tail, defaultReadLines, maxReadLines)
+		ring := make([]LogLine, 0, tail)
+		for sc.next() {
+			if sc.lineOff < skipBefore {
+				continue
+			}
+			if len(ring) == tail {
+				ring = ring[1:]
+			}
+			ring = append(ring, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+		}
+		res.Lines = ring
+	} else {
+		limit := clampLimit(o.Limit, defaultReadLines, maxReadLines)
+		offset := 1
+		if parse == nil && o.Cursor == 0 && o.Offset > 1 {
+			offset = o.Offset
+		}
+		for sc.next() {
+			if sc.lineOff < skipBefore || (sc.lineN > 0 && sc.lineN < offset) {
+				continue
+			}
+			if len(res.Lines) == limit {
+				res.HasMore = true
+				res.NextCursor = sc.lineOff
+				break
+			}
+			res.Lines = append(res.Lines, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+		}
+	}
+
+	if len(res.Lines) > 0 {
+		res.StartLine = res.Lines[0].N
+	}
+	if !res.HasMore && !sc.pastTo && sc.n > 0 {
+		res.TotalLines = sc.n - 1
+	}
+	if sc.err != nil {
+		res.Note = strings.TrimSpace(res.Note + " file ended unexpectedly: " + sc.err.Error())
+	}
+	if parse != nil {
+		first, last := lf.timeSpan(parse)
+		if !first.IsZero() {
+			res.FileFirst = first.Format(tsLayout)
+		}
+		if !last.IsZero() {
+			res.FileLast = last.Format(tsLayout)
+		}
+		if len(res.Lines) == 0 {
+			res.Note = "no entries in this time range in this file; check file_first_time/file_last_time — " +
+				"older entries may be in a rotated file (list_logs with time_range=true shows each file's span)"
+		}
+	}
+	return res, nil
+}
+
+// ── Searching ────────────────────────────────────────────────────────────────
+
+type SearchMatch struct {
+	Path   string    `json:"path"`
+	Line   int       `json:"line"`
+	Text   string    `json:"text"`
+	Before []LogLine `json:"before,omitempty"`
+	After  []LogLine `json:"after,omitempty"`
+}
+
+type SearchResult struct {
+	Query        string        `json:"query"`
+	Path         string        `json:"path"`
+	Range        *RangeView    `json:"range,omitempty"`
+	FilesScanned int           `json:"files_scanned"`
+	FilesSkipped int           `json:"files_skipped,omitempty"` // time filter: no timestamps or too old
+	Matches      []SearchMatch `json:"matches"`
+	Truncated    bool          `json:"truncated"` // stopped early at the match/file limit
+}
+
+type SearchOptions struct {
+	Query         string
+	Regex         bool
+	CaseSensitive bool
+	Context       int
+	Limit         int
+	FileGlob      string // optional, matched against the base name, e.g. "*.log"
+	From, To      string // optional time range
+}
+
+// searchLogs greps a file, or every file under a directory, for a keyword or
+// regex, optionally only within a time range.
+func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
+	if opt.Query == "" {
+		return nil, errors.New("query is required")
+	}
+	root, err := resolveLogPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Stat(root)
+	if err != nil {
+		return nil, errNotFound
+	}
+
+	var match func([]byte) bool
+	if opt.Regex {
+		pat := opt.Query
+		if !opt.CaseSensitive {
+			pat = "(?i)" + pat
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, errors.New("invalid regex: " + err.Error())
+		}
+		match = re.Match
+	} else if opt.CaseSensitive {
+		q := []byte(opt.Query)
+		match = func(s []byte) bool { return bytes.Contains(s, q) }
+	} else {
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(opt.Query))
+		match = re.Match
+	}
+	if opt.FileGlob != "" {
+		if _, err := filepath.Match(opt.FileGlob, ""); err != nil {
+			return nil, errors.New("invalid file_glob: " + err.Error())
+		}
+	}
+	tr, err := parseTimeRange(opt.From, opt.To, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
+	limit := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
+	ctxN := min(max(opt.Context, 0), maxContextLines)
+
+	res := &SearchResult{Query: opt.Query, Path: relLogPath(root), Matches: []SearchMatch{}}
+	if tr.active() {
+		res.Range = tr.view()
+	}
+
+	scanFile := func(path string, single bool) error {
+		lf, err := openLog(path)
+		if err != nil {
+			return err
+		}
+		defer lf.Close()
+		var parse tsParser
+		if tr.active() {
+			if !single && !tr.from.IsZero() && lf.info.ModTime().Before(tr.from) {
+				res.FilesSkipped++ // last written before the range starts
+				return nil
+			}
+			if parse, err = lf.detectFormat(); err != nil {
+				if single {
+					return err
+				}
+				res.FilesSkipped++
+				return nil
+			}
+		}
+		sc, err := openScanner(lf, parse, tr, 0)
+		if err != nil {
+			if single {
+				return err
+			}
+			return nil
+		}
+		res.FilesScanned++
+		relp := relLogPath(path)
+		var before []LogLine
+		var pending []int // indices into res.Matches still collecting "after" context
+		for sc.next() {
+			ll := LogLine{N: sc.lineN}
+			needText := ctxN > 0 || len(pending) > 0
+			if needText {
+				ll.Text = trimLine(sc.text)
+			}
+
+			kept := pending[:0]
+			for _, i := range pending {
+				m := &res.Matches[i]
+				m.After = append(m.After, ll)
+				if len(m.After) < ctxN {
+					kept = append(kept, i)
+				}
+			}
+			pending = kept
+
+			if match(sc.text) {
+				if len(res.Matches) >= limit {
+					res.Truncated = true
+					return nil
+				}
+				if !needText {
+					ll.Text = trimLine(sc.text)
+				}
+				m := SearchMatch{Path: relp, Line: ll.N, Text: ll.Text}
+				if ctxN > 0 {
+					m.Before = append([]LogLine(nil), before...)
+				}
+				res.Matches = append(res.Matches, m)
+				if ctxN > 0 {
+					pending = append(pending, len(res.Matches)-1)
+				}
+			}
+			if ctxN > 0 {
+				before = append(before, ll)
+				if len(before) > ctxN {
+					before = before[1:]
+				}
+			}
+		}
+		return nil
+	}
+
+	if !fi.IsDir() {
+		if err := scanFile(root, true); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if res.Truncated {
+			return filepath.SkipAll
+		}
+		if opt.FileGlob != "" {
+			if ok, _ := filepath.Match(opt.FileGlob, d.Name()); !ok {
+				return nil
+			}
+		}
+		if res.FilesScanned >= maxSearchFiles {
+			res.Truncated = true
+			return filepath.SkipAll
+		}
+		scanFile(path, false)
+		return nil
+	})
+	return res, nil
+}
