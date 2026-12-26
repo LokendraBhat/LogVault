@@ -4,15 +4,6 @@ import "html/template"
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
-// Entry is a raw directory entry (used for intermediate processing).
-type Entry struct {
-	Name     string
-	IsDir    bool
-	Size     string
-	Modified string
-	RelPath  string
-}
-
 // Crumb represents one segment in the breadcrumb navigation trail.
 type Crumb struct {
 	Name   string

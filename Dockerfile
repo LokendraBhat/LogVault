@@ -26,4 +26,7 @@ VOLUME ["/app/logs"]
 
 EXPOSE 8080
 
+# Run as a non-root user (65532:65532). Mounted logs must be readable by this UID.
+USER 65532:65532
+
 ENTRYPOINT ["/logvault"]

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"time"
 )
@@ -130,14 +129,6 @@ var mcpTools = []mcpTool{
 // ── HTTP handler ─────────────────────────────────────────────────────────────
 
 func mcpHandler(w http.ResponseWriter, r *http.Request) {
-	// Guard against DNS-rebinding: browsers always send Origin; it must be us.
-	if o := r.Header.Get("Origin"); o != "" {
-		if u, err := url.Parse(o); err != nil || u.Host != r.Host {
-			writeJSONError(w, http.StatusForbidden, "origin not allowed")
-			return
-		}
-	}
-
 	// Stateless server: no server-initiated SSE stream (GET) and no sessions (DELETE).
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")

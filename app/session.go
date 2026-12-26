@@ -16,27 +16,49 @@ var (
 	sessions   = map[string]session{}
 	sessionsMu sync.Mutex
 	// sessionTTL default is 8 hours; overridable via SESSION_TTL_HOURS in main().
-	sessionTTL = 8 * time.Hour
+	sessionTTL    = 8 * time.Hour
+	lastSessionGC time.Time
 )
 
-func newSession() string {
+const sessionGcInterval = time.Minute
+
+// sweepExpiredSessionsLocked prunes expired sessions at most once per interval.
+func sweepExpiredSessionsLocked(now time.Time) {
+	if now.Sub(lastSessionGC) < sessionGcInterval {
+		return
+	}
+	lastSessionGC = now
+	for token, s := range sessions {
+		if now.Sub(s.createdAt) > sessionTTL {
+			delete(sessions, token)
+		}
+	}
+}
+
+func newSession() (string, error) {
 	b := make([]byte, 16)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	token := hex.EncodeToString(b)
+	now := time.Now()
 	sessionsMu.Lock()
-	sessions[token] = session{createdAt: time.Now()}
+	sweepExpiredSessionsLocked(now)
+	sessions[token] = session{createdAt: now}
 	sessionsMu.Unlock()
-	return token
+	return token, nil
 }
 
 func validSession(token string) bool {
 	sessionsMu.Lock()
 	defer sessionsMu.Unlock()
+	now := time.Now()
+	sweepExpiredSessionsLocked(now)
 	s, ok := sessions[token]
 	if !ok {
 		return false
 	}
-	if time.Since(s.createdAt) > sessionTTL {
+	if now.Sub(s.createdAt) > sessionTTL {
 		delete(sessions, token)
 		return false
 	}

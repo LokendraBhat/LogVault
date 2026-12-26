@@ -2,12 +2,35 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
+	"net/http"
 	"os"
+	"path"
 	"sort"
 	"strings"
 )
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// httpLogError writes the standard error response for a log path failure.
+func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
+	if err == errOutside {
+		http.Error(w, "Access denied", http.StatusForbidden)
+	} else {
+		http.NotFound(w, r)
+	}
+}
+
+// resolveUI resolves a URL-supplied relative log path and writes the error
+// response if it is invalid/outside the log root.
+func resolveUI(w http.ResponseWriter, r *http.Request, name string) (string, bool) {
+	fp, err := resolveLogPath(name)
+	if err != nil {
+		httpLogError(w, r, err)
+		return "", false
+	}
+	return fp, true
+}
 
 func formatSize(bytes int64) string {
 	switch {
@@ -22,16 +45,16 @@ func formatSize(bytes int64) string {
 	}
 }
 
-// listDir reads dir and returns a sorted slice of EntryView.
+// listDir reads dir under logsRoot and returns a sorted slice of EntryView.
 // relBase is the path relative to logsDir (used to build URLs).
-func listDir(dir string, relBase string) ([]EntryView, error) {
-	entries, err := os.ReadDir(dir)
+func listDir(root *os.Root, relDir string, relBase string) ([]EntryView, error) {
+	entries, err := fs.ReadDir(root.FS(), relDir)
 	if err != nil {
 		return nil, err
 	}
 	var result []EntryView
 	for _, e := range entries {
-		info, err := e.Info()
+		info, err := root.Stat(path.Join(relDir, e.Name()))
 		if err != nil {
 			continue
 		}
@@ -41,10 +64,10 @@ func listDir(dir string, relBase string) ([]EntryView, error) {
 		}
 		ev := EntryView{
 			Name:     e.Name(),
-			IsDir:    e.IsDir(),
+			IsDir:    info.IsDir(),
 			Modified: info.ModTime().Format("2006-01-02 15:04"),
 		}
-		if e.IsDir() {
+		if info.IsDir() {
 			ev.BrowseURL = p("/browse/" + rel)
 		} else {
 			ev.Size = formatSize(info.Size())

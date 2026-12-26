@@ -50,6 +50,17 @@ volumes:
 
 Each mounted path becomes a browsable folder in the UI.
 
+The container runs as non-root `65532:65532`, so mounted logs must be readable by that UID/GID (directories need `r-x`, files need `r`). If your apps write group-readable logs (for example `640 root:adm`), keep `user: "65532:65532"` and list the host log group IDs under `group_add`:
+
+```yaml
+user: "65532:65532"
+group_add:
+  - "1001"   # app A log group
+  - "1002"   # app B log group
+```
+
+Alternatively, set `user` to the app's own non-root UID:GID (e.g. `"1000:1000"`). Check ownership with `stat -c '%u:%g %a %n' <path>`. Avoid `chmod o+r` on sensitive logs; use groups or ACLs, and make sure log rotation preserves the group.
+
 ### 2. Run
 
 ```bash
@@ -300,11 +311,12 @@ This makes each service appear as a top-level folder in the browser.
 
 - Compiled with `CGO_ENABLED=0` — fully static, no libc dependency
 - Mount logs as `:ro` (read-only) to prevent any writes
-- Path traversal (`../../etc/passwd`) is rejected via `filepath.Clean` prefix check
-- No shell or OS utilities inside the final image — minimal attack surface
+- Path traversal is rejected and files are opened through `os.Root`, confined to the logs root, so symlinks or junctions escaping the root are rejected
+- No shell or OS utilities inside the final image — minimal attack surface; the container runs as non-root (`USER 65532:65532`)
 - Session tokens are 16-byte cryptographically random hex strings
-- Session cookie is `HttpOnly` and `SameSite=Lax`
-- API token compared in constant time; `/mcp` rejects cross-origin browser requests (DNS-rebinding guard)
-- API and MCP are strictly read-only; symlinks escaping the logs root are rejected
+- Session cookie is `HttpOnly` and `SameSite=Lax`; serve over HTTPS and set the `Secure` flag at the reverse proxy
+- Login credentials and the API token are compared in constant time
+- API and MCP are strictly read-only
+- `/mcp` does not restrict browser `Origin` headers; protect it with `API_TOKEN` / login auth and keep it behind your reverse proxy
 
 ---

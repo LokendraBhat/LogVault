@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"sync"
@@ -137,9 +138,16 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	user := r.FormValue("username")
 	pass := r.FormValue("password")
 
-	if user == auth.username && pass == auth.password {
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(auth.username)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(auth.password)) == 1
+	if userOK && passOK {
 		resetFailedLogins()
-		token := newSession()
+		token, err := newSession()
+		if err != nil {
+			fmt.Printf("Failed to create session: %v\n", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
 		cookiePath := "/"
 		if basePath != "" {
 			cookiePath = basePath + "/"

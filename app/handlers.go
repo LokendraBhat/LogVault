@@ -6,7 +6,6 @@ import (
 	"html/template"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,20 +17,33 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 	subPath := strings.TrimPrefix(r.URL.Path, p("/browse/"))
 	subPath = strings.Trim(subPath, "/")
 
-	targetDir := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(subPath)))
-	base := filepath.Clean(logsDir)
-	if targetDir != base && !strings.HasPrefix(targetDir, base+string(os.PathSeparator)) {
-		http.Error(w, "Access denied", http.StatusForbidden)
+	targetDir, ok := resolveUI(w, r, subPath)
+	if !ok {
 		return
 	}
 
-	info, err := os.Stat(targetDir)
-	if err != nil || !info.IsDir() {
+	logRoot, err := openLogsRoot()
+	if err != nil {
+		httpLogError(w, r, err)
+		return
+	}
+	defer logRoot.Close()
+	relDir, err := relFromAbs(targetDir)
+	if err != nil {
+		httpLogError(w, r, err)
+		return
+	}
+	info, err := logRoot.Stat(relDir)
+	if err != nil {
+		httpLogError(w, r, mapRootErr(err))
+		return
+	}
+	if !info.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
 
-	entries, err := listDir(targetDir, subPath)
+	entries, err := listDir(logRoot, relDir, subPath)
 	if err != nil {
 		entries = []EntryView{}
 	}
@@ -59,21 +71,18 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(name)))
-	base := filepath.Clean(logsDir) + string(os.PathSeparator)
-	if !strings.HasPrefix(fp, base) {
-		http.Error(w, "Access denied", http.StatusForbidden)
+	fp, ok := resolveUI(w, r, name)
+	if !ok {
 		return
 	}
 
-	f, err := os.Open(fp)
+	f, fi, err := openLogHandle(fp)
 	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
+		httpLogError(w, r, err)
 		return
 	}
 	defer f.Close()
 
-	fi, _ := f.Stat()
 	if fi.IsDir() {
 		http.Error(w, "Cannot download a directory", http.StatusBadRequest)
 		return
@@ -92,26 +101,22 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(name)))
-	base := filepath.Clean(logsDir) + string(os.PathSeparator)
-	if !strings.HasPrefix(fp, base) {
-		http.Error(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	fi, err := os.Stat(fp)
-	if err != nil || fi.IsDir() {
-		http.NotFound(w, r)
+	fp, ok := resolveUI(w, r, name)
+	if !ok {
 		return
 	}
 
 	const maxBytes = 5 * 1024 * 1024 // 5 MB
-	f, err := os.Open(fp)
+	f, fi, err := openLogHandle(fp)
 	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
+		httpLogError(w, r, err)
 		return
 	}
 	defer f.Close()
+	if fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
 
 	truncated := fi.Size() > maxBytes
 	if truncated {

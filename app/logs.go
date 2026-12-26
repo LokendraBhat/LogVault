@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -46,9 +47,46 @@ var (
 
 const tsLayout = "2006-01-02T15:04:05Z07:00"
 
+func mapRootErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return errNotFound
+	}
+	return errOutside
+}
+
+// openLogsRoot opens logsDir as an os.Root, which enforces confinement at the
+// filesystem level (including junctions/reparse points on Windows).
+func openLogsRoot() (*os.Root, error) {
+	r, err := os.OpenRoot(logsDir)
+	if err != nil {
+		return nil, mapRootErr(err)
+	}
+	return r, nil
+}
+
+// relFromAbs maps an absolute (lexical) path under logsDir to an os.Root path.
+func relFromAbs(abs string) (string, error) {
+	clean := filepath.Clean(abs)
+	base := filepath.Clean(logsDir)
+	if clean == base {
+		return ".", nil
+	}
+	if !strings.HasPrefix(clean, base+string(os.PathSeparator)) {
+		return "", errOutside
+	}
+	rel, err := filepath.Rel(base, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", errOutside
+	}
+	return filepath.ToSlash(rel), nil
+}
+
 // resolveLogPath maps a client-supplied relative path ("api/app.log", "/api",
-// "") to an absolute path inside logsDir, rejecting traversal attempts.
-// Symlinks inside logsDir are followed and re-checked.
+// "") to a lexical absolute path inside logsDir. Symlink confinement is
+// enforced when files are opened through logsRoot/openLogHandle.
 func resolveLogPath(rel string) (string, error) {
 	rel = strings.Trim(strings.TrimPrefix(rel, logsDir), "/")
 	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(rel)))
@@ -56,25 +94,57 @@ func resolveLogPath(rel string) (string, error) {
 	if fp != base && !strings.HasPrefix(fp, base+string(os.PathSeparator)) {
 		return "", errOutside
 	}
-	if real, err := filepath.EvalSymlinks(fp); err == nil {
-		realBase, _ := filepath.EvalSymlinks(base)
-		if realBase == "" {
-			realBase = base
-		}
-		if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
-			return "", errOutside
-		}
-	}
 	return fp, nil
 }
 
 // relLogPath is the inverse of resolveLogPath: absolute → path relative to logsDir.
 func relLogPath(abs string) string {
-	r, err := filepath.Rel(logsDir, abs)
-	if err != nil || r == "." {
+	rel, err := relFromAbs(abs)
+	if err != nil || rel == "." {
 		return ""
 	}
-	return filepath.ToSlash(r)
+	return rel
+}
+
+// openLogHandle opens a file inside logsDir through os.Root.
+func openLogHandle(fp string) (*os.File, fs.FileInfo, error) {
+	rel, err := relFromAbs(fp)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := openLogsRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, mapRootErr(err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, mapRootErr(err)
+	}
+	return f, fi, nil
+}
+
+// statLogHandle stats a path inside logsDir through os.Root.
+func statLogHandle(fp string) (fs.FileInfo, error) {
+	rel, err := relFromAbs(fp)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openLogsRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	fi, err := root.Stat(rel)
+	if err != nil {
+		return nil, mapRootErr(err)
+	}
+	return fi, nil
 }
 
 // ── Log file handle ──────────────────────────────────────────────────────────
@@ -88,17 +158,15 @@ type logFile struct {
 }
 
 func openLog(fp string) (*logFile, error) {
-	fi, err := os.Stat(fp)
-	if err != nil {
-		return nil, errNotFound
-	}
-	if fi.IsDir() {
-		return nil, errIsDir
-	}
-	f, err := os.Open(fp)
+	f, fi, err := openLogHandle(fp)
 	if err != nil {
 		return nil, err
 	}
+	if fi.IsDir() {
+		f.Close()
+		return nil, errIsDir
+	}
+	fp = filepath.Clean(fp)
 	var magic [2]byte
 	n, _ := f.ReadAt(magic[:], 0)
 	return &logFile{path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
@@ -363,9 +431,18 @@ func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(dir)
+	relDir, err := relFromAbs(dir)
 	if err != nil {
-		return nil, errNotFound
+		return nil, err
+	}
+	logRoot, err := openLogsRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer logRoot.Close()
+	fi, err := logRoot.Stat(relDir)
+	if err != nil {
+		return nil, mapRootErr(err)
 	}
 	if !fi.IsDir() {
 		return nil, errors.New("path is a file, not a directory")
@@ -405,28 +482,30 @@ func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
 	}
 
 	if !recursive {
-		entries, err := os.ReadDir(dir)
+		entries, err := fs.ReadDir(logRoot.FS(), relDir)
 		if err != nil {
-			return nil, err
+			return nil, mapRootErr(err)
 		}
 		for _, d := range entries {
-			if info, err := d.Info(); err == nil {
-				add(filepath.Join(dir, d.Name()), info)
+			relp := path.Join(relDir, d.Name())
+			info, err := logRoot.Stat(relp)
+			if err == nil {
+				add(filepath.Join(logsDir, filepath.FromSlash(relp)), info)
 			}
 		}
 		return res, nil
 	}
 
-	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	fs.WalkDir(logRoot.FS(), relDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
 		if len(res.Entries) >= maxListEntries {
 			res.Truncated = true
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
-		if info, err := d.Info(); err == nil {
-			add(path, info)
+		if info, err := logRoot.Stat(p); err == nil {
+			add(filepath.Join(logsDir, filepath.FromSlash(p)), info)
 		}
 		return nil
 	})
@@ -634,9 +713,18 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(root)
+	relRoot, err := relFromAbs(root)
 	if err != nil {
-		return nil, errNotFound
+		return nil, err
+	}
+	logRoot, err := openLogsRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer logRoot.Close()
+	fi, err := logRoot.Stat(relRoot)
+	if err != nil {
+		return nil, mapRootErr(err)
 	}
 
 	var match func([]byte) bool
@@ -757,12 +845,12 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 		return res, nil
 	}
 
-	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	fs.WalkDir(logRoot.FS(), relRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
 		if res.Truncated {
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
 		if opt.FileGlob != "" {
 			if ok, _ := filepath.Match(opt.FileGlob, d.Name()); !ok {
@@ -771,9 +859,10 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 		}
 		if res.FilesScanned >= maxSearchFiles {
 			res.Truncated = true
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
-		scanFile(path, false)
+		abs := filepath.Join(logsDir, filepath.FromSlash(p))
+		scanFile(abs, false)
 		return nil
 	})
 	return res, nil

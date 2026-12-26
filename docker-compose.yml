@@ -9,6 +9,13 @@ services:
       - /var/log:/app/logs/system:ro
       ## Optional: mount a local logo file for LOGO_PATH below
       - ./app/logo.png:/app/logo.png:ro
+    # The image runs as non-root 65532:65532 and mounted logs must be readable by it.
+    # Either set user to the app's own non-root UID:GID (e.g. "1000:1000"), or
+    # uncomment host log groups below (directories need r-x, files r; logs stay :ro).
+    user: "65532:65532"
+    # group_add:
+    #   - "1001"   # app A log group
+    #   - "1002"   # app B log group
     environment:
       # ── Optional: Base path for reverse proxy subpath ─────────────────
       # Set this if serving under a subpath e.g. https://host/logvault/

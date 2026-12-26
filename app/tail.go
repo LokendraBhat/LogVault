@@ -24,16 +24,14 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(name)))
-	base := filepath.Clean(logsDir) + string(os.PathSeparator)
-	if !strings.HasPrefix(fp, base) {
-		http.Error(w, "Access denied", http.StatusForbidden)
+	fp, ok := resolveUI(w, r, name)
+	if !ok {
 		return
 	}
 
-	fi, err := os.Stat(fp)
+	fi, err := statLogHandle(fp)
 	if err != nil || fi.IsDir() {
-		http.NotFound(w, r)
+		httpLogError(w, r, err)
 		return
 	}
 
@@ -129,25 +127,10 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(name)))
-	base := filepath.Clean(logsDir) + string(os.PathSeparator)
-	if !strings.HasPrefix(fp, base) {
-		http.Error(w, "Access denied", http.StatusForbidden)
+	fp, ok := resolveUI(w, r, name)
+	if !ok {
 		return
 	}
-
-	f, err := os.Open(fp)
-	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
-		return
-	}
-	fi, err := f.Stat()
-	if err != nil || fi.IsDir() {
-		f.Close()
-		http.Error(w, "File not found", http.StatusNotFound)
-		return
-	}
-	defer func() { f.Close() }() // f may be swapped on rotation
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -170,24 +153,55 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	since, sinceErr := strconv.ParseInt(sinceStr, 10, 64)
 	haveSince := sinceStr != "" && sinceErr == nil && since >= 0
 
-	size := fi.Size()
-	pos := backlogOffset(f, size, backlog)
-	replaced := false
-	if haveSince {
-		switch {
-		case since <= size && size-since <= tailMaxResumeGap:
-			pos = since
-		case since > size: // file shrank while we were away: truncated or rotated
-			replaced = true
-			if size <= tailMaxResumeGap {
-				pos = 0
-			}
-		}
-	}
-	if _, err := f.Seek(pos, io.SeekStart); err != nil {
-		http.Error(w, "Seek failed", http.StatusInternalServerError)
+	var (
+		catchup  []byte
+		watch    *tailWatcher
+		sub      *tailSub
+		replaced bool
+		pos      int64
+	)
+	rel := relLogPath(fp)
+	if rel == "" {
+		http.NotFound(w, r)
 		return
 	}
+	for attempt := 0; ; attempt++ {
+		f, fi, err := openLogHandle(fp)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		if fi.IsDir() {
+			f.Close()
+			http.Error(w, "File not found", http.StatusNotFound)
+			return
+		}
+		size := fi.Size()
+		pos = backlogOffset(f, size, backlog)
+		replaced = false
+		if haveSince {
+			switch {
+			case since <= size && size-since <= tailMaxResumeGap:
+				pos = since
+			case since > size: // file shrank while we were away: truncated or rotated
+				replaced = true
+				if size <= tailMaxResumeGap {
+					pos = 0
+				}
+			}
+		}
+		var errSub error
+		watch, sub, catchup, errSub = tailStreams.subscribe(rel, f, fi, pos)
+		if errSub == nil {
+			break
+		}
+		if errSub == errTailChanged && attempt < 3 {
+			continue
+		}
+		http.Error(w, "File changed, retry", http.StatusInternalServerError)
+		return
+	}
+	defer tailStreams.unsubscribe(watch, sub)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -197,7 +211,6 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	// ── Event writer ──
 	var out bytes.Buffer // "data:" lines of the event being built
 	var pending []byte   // bytes after the last newline (incomplete line)
-	lastWrite := time.Now()
 
 	// lineEnd is the offset just past the last complete line sent: the resume point.
 	lineEnd := func() int64 { return pos - int64(len(pending)) }
@@ -211,10 +224,14 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "\n")
 		out.Reset()
 		flusher.Flush()
-		lastWrite = time.Now()
 	}
 	emitLine := func(line []byte) {
 		line = bytes.TrimRight(line, "\r")
+		// A bare CR inside a line would end the SSE data field and let log
+		// contents inject events; replace it with a space.
+		if bytes.IndexByte(line, '\r') >= 0 {
+			line = bytes.ReplaceAll(line, []byte{'\r'}, []byte{' '})
+		}
 		out.WriteString("data: ")
 		out.Write(line)
 		out.WriteByte('\n')
@@ -222,39 +239,57 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 			flushEvent()
 		}
 	}
-
-	buf := make([]byte, 64<<10)
-	// drain reads everything currently available and emits complete lines.
-	drain := func() {
-		for {
-			k, err := f.Read(buf)
-			if k > 0 {
-				pos += int64(k)
-				pending = append(pending, buf[:k]...)
-				for {
-					idx := bytes.IndexByte(pending, '\n')
-					if idx < 0 {
-						break
-					}
-					emitLine(pending[:idx])
-					pending = pending[idx+1:]
-				}
-				if len(pending) >= tailMaxLineBytes {
-					emitLine(pending)
-					pending = pending[:0]
-				}
-				pending = append([]byte(nil), pending...) // don't pin the old backing array
-			}
-			if err != nil || k == 0 {
-				return
-			}
-		}
-	}
 	sendRotated := func(reason string) {
 		flushEvent()
 		fmt.Fprintf(w, "id: %d\nevent: rotated\ndata: %s\n\n", lineEnd(), reason)
 		flusher.Flush()
-		lastWrite = time.Now()
+	}
+	applyData := func(off int64, data []byte) bool {
+		if off+int64(len(data)) <= pos {
+			return true
+		}
+		if off < pos {
+			data = data[pos-off:]
+		} else if off > pos {
+			return false
+		}
+		pos += int64(len(data))
+		pending = append(pending, data...)
+		for {
+			idx := bytes.IndexByte(pending, '\n')
+			if idx < 0 {
+				break
+			}
+			emitLine(pending[:idx])
+			pending = pending[idx+1:]
+		}
+		if len(pending) >= tailMaxLineBytes {
+			emitLine(pending)
+			pending = pending[:0]
+		}
+		pending = append([]byte(nil), pending...) // don't pin the old backing array
+		return true
+	}
+	processEvent := func(ev tailEvent) bool {
+		if !ev.rotated {
+			return applyData(ev.off, ev.data)
+		}
+		if ev.reason == "truncated" {
+			if pos <= ev.size {
+				return true // our position is still valid in the new file
+			}
+			pos, pending = 0, nil
+			sendRotated("truncated")
+			return true
+		}
+		if len(pending) > 0 {
+			emitLine(pending)
+			pending = nil
+		}
+		flushEvent() // old file's lines carry the old file's offset
+		pos = 0
+		sendRotated("rotated")
+		return true
 	}
 
 	// Tell the client where it is, so "Clear" and reconnects can resume.
@@ -264,47 +299,46 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if replaced {
 		sendRotated("rotated")
 	}
+	if len(catchup) > 0 {
+		if !applyData(pos, catchup) {
+			return
+		}
+		flushEvent()
+	}
 
-	ticker := time.NewTicker(tailPollInterval)
-	defer ticker.Stop()
+	heartbeat := time.NewTicker(tailHeartbeat)
+	defer heartbeat.Stop()
 	ctx := r.Context()
 	for {
-		drain()
-
-		// Detect rotation / truncation by looking at the path again.
-		if cur, err := os.Stat(fp); err == nil {
-			if !os.SameFile(fi, cur) {
-				if nf, err := os.Open(fp); err == nil {
-					drain() // last bytes written to the old file
-					if len(pending) > 0 {
-						emitLine(pending)
-						pending = nil
-					}
-					flushEvent() // old file's lines carry the old file's offset
-					f.Close()
-					f, fi, pos, pending = nf, cur, 0, nil
-					sendRotated("rotated")
-					drain()
-				}
-			} else if cur.Size() < pos {
-				f.Seek(0, io.SeekStart)
-				pos, pending = 0, nil
-				sendRotated("truncated")
-				drain()
-			}
-		}
-
-		flushEvent()
-		if time.Since(lastWrite) >= tailHeartbeat {
-			io.WriteString(w, ": ping\n\n")
-			flusher.Flush()
-			lastWrite = time.Now()
-		}
-
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case ev, ok := <-sub.ch:
+			if !ok {
+				return
+			}
+			if !processEvent(ev) {
+				return
+			}
+			for draining := true; draining; {
+				select {
+				case ev2, ok2 := <-sub.ch:
+					if !ok2 {
+						flushEvent()
+						return
+					}
+					if !processEvent(ev2) {
+						return
+					}
+				default:
+					draining = false
+				}
+			}
+			flushEvent()
+		case <-heartbeat.C:
+			flushEvent()
+			io.WriteString(w, ": ping\n\n")
+			flusher.Flush()
 		}
 	}
 }
