@@ -15,6 +15,18 @@ import (
 // Run with: logvault agent
 // Env: LOGS_DIR, AGENT_LISTEN (default :9090), AGENT_TOKEN (required)
 
+func agentRequestAccess(r *http.Request) (*Access, error) {
+	s := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if s == "" {
+		return allowAllAccess, nil
+	}
+	clean, err := cleanRelPath(s)
+	if err != nil || clean == "" {
+		return nil, errOutside
+	}
+	return newScopeAccess(localSource, clean), nil
+}
+
 func agentWithAuth(token string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ok := false
@@ -54,7 +66,12 @@ func runAgent() {
 			return
 		}
 		q := r.URL.Query()
-		res, err := listLocalLogs(q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"))
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
+		res, err := listLocalLogs(q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"), acc)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
@@ -72,6 +89,11 @@ func runAgent() {
 			return
 		}
 		cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
 		res, err := readLocalLog(q.Get("path"), ReadOptions{
 			Offset: qInt(q, "offset"),
 			Limit:  qInt(q, "limit"),
@@ -79,7 +101,7 @@ func runAgent() {
 			From:   q.Get("from"),
 			To:     q.Get("to"),
 			Cursor: cursor,
-		})
+		}, acc)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
@@ -92,6 +114,11 @@ func runAgent() {
 			return
 		}
 		q := r.URL.Query()
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
 		res, err := searchLocalLogs(q.Get("path"), SearchOptions{
 			Query:         q.Get("q"),
 			Regex:         qBool(q, "regex"),
@@ -101,7 +128,7 @@ func runAgent() {
 			FileGlob:      q.Get("glob"),
 			From:          q.Get("from"),
 			To:            q.Get("to"),
-		})
+		}, acc)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
@@ -115,7 +142,12 @@ func runAgent() {
 		}
 		q := r.URL.Query()
 		p := q.Get("path")
-		fp, err := resolveLogPath(p)
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
+		canon, fp, err := resolveLocalAuthorized(p, acc, false)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
@@ -126,7 +158,7 @@ func runAgent() {
 			return
 		}
 		writeJSON(w, http.StatusOK, remoteStatResult{
-			Path:     p,
+			Path:     canon,
 			Size:     fi.Size(),
 			Modified: fi.ModTime().Format("2006-01-02 15:04"),
 			IsDir:    fi.IsDir(),
@@ -143,7 +175,12 @@ func runAgent() {
 			writeJSONError(w, http.StatusBadRequest, "path is required")
 			return
 		}
-		fp, err := resolveLogPath(rel)
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
+		_, fp, err := resolveLocalAuthorized(rel, acc, false)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
@@ -171,7 +208,12 @@ func runAgent() {
 			writeJSONError(w, http.StatusBadRequest, "path is required")
 			return
 		}
-		fp, err := resolveLogPath(rel)
+		acc, err := agentRequestAccess(r)
+		if err != nil {
+			writeJSONError(w, logErrStatus(err), err.Error())
+			return
+		}
+		_, fp, err := resolveLocalAuthorized(rel, acc, false)
 		if err != nil {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return

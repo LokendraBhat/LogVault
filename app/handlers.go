@@ -41,40 +41,44 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 	source, rel := splitSourcePath(subPath)
 	rel = strings.TrimLeft(rel, "/")
 
+	access := accessFromRequest(r)
 	var entries []EntryView
 	if source == localSource {
 		subPath = rel
-		targetDir, ok := resolveUI(w, r, rel)
-		if !ok {
-			return
-		}
-		logRoot, err := openLogsRoot()
-		if err != nil {
-			httpLogError(w, r, err)
-			return
-		}
-		defer logRoot.Close()
-		relDir, err := relFromAbs(targetDir)
-		if err != nil {
-			httpLogError(w, r, err)
-			return
-		}
-		info, err := logRoot.Stat(relDir)
-		if err != nil {
-			httpLogError(w, r, mapRootErr(err))
-			return
-		}
-		if !info.IsDir() {
-			http.NotFound(w, r)
-			return
-		}
-
-		entries, err = listDir(logRoot, relDir, subPath)
-		if err != nil {
-			entries = []EntryView{}
+		if rel == "" && authModeCurrent == authModeRBAC && !access.HasSource(localSource) {
+			// Remote-only user at the global root: show allowed remote sources only.
+		} else {
+			canonRel, _, err := resolveLocalAuthorized(rel, access, true)
+			if err != nil {
+				httpLogError(w, r, err)
+				return
+			}
+			logRoot, err := openLogsRoot()
+			if err != nil {
+				httpLogError(w, r, err)
+				return
+			}
+			defer logRoot.Close()
+			fsRel := relRoot(canonRel)
+			info, err := logRoot.Stat(fsRel)
+			if err != nil {
+				httpLogError(w, r, mapRootErr(err))
+				return
+			}
+			if !info.IsDir() {
+				http.NotFound(w, r)
+				return
+			}
+			entries, err = listDir(logRoot, fsRel, subPath, access)
+			if err != nil {
+				entries = []EntryView{}
+			}
 		}
 		if subPath == "" {
 			for _, id := range remoteSourceOrder {
+				if !access.HasSource(id) {
+					continue
+				}
 				entries = append(entries, EntryView{
 					Name:      id + ":",
 					IsDir:     true,
@@ -117,7 +121,13 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if source != localSource {
-		resp, err := remoteDownloadRequest(r.Context(), source, rel, "")
+		clean, scope, err := remoteExactScope(r.Context(), source, rel)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		rel = clean
+		resp, err := remoteDownloadRequest(r.Context(), source, rel, "", scope)
 		if err != nil {
 			httpLogError(w, r, err)
 			return
@@ -196,7 +206,13 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 	const maxBytes = 5 * 1024 * 1024 // 5 MB
 
 	if source != localSource {
-		resp, err := remoteDownloadRequest(r.Context(), source, rel, fmt.Sprintf("bytes=-%d", maxBytes))
+		clean, scope, err := remoteExactScope(r.Context(), source, rel)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		rel = clean
+		resp, err := remoteDownloadRequest(r.Context(), source, rel, fmt.Sprintf("bytes=-%d", maxBytes), scope)
 		if err != nil {
 			httpLogError(w, r, err)
 			return

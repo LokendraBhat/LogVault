@@ -24,30 +24,55 @@ import (
 // apiToken, if set, is the bearer token accepted by /api/* and /mcp.
 var apiToken string
 
-// apiAuthorized reports whether r may use the API / MCP endpoints.
-func apiAuthorized(r *http.Request) bool {
-	if apiToken != "" {
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			got := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-			if subtle.ConstantTimeCompare([]byte(got), []byte(apiToken)) == 1 {
-				return true
+// apiAuthorized returns the request principal if r may use the API / MCP endpoints.
+func apiAuthorized(r *http.Request) (*principal, bool) {
+	bearer := ""
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		bearer = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	switch authModeCurrent {
+	case authModeRBAC:
+		if bearer != "" {
+			if u := rbac.tokenUser(bearer); u != nil {
+				return &principal{name: u.name, access: u.access}, true
 			}
 		}
+		if s, ok := sessionForToken(sessionToken(r)); ok {
+			if u := rbac.hasUser(s.username); u != nil {
+				return &principal{name: u.name, access: u.access}, true
+			}
+		}
+		return nil, false
+	case authModeLegacy:
+		if apiToken != "" && bearer != "" {
+			if subtle.ConstantTimeCompare([]byte(bearer), []byte(apiToken)) == 1 {
+				return &principal{name: "api", access: allowAllAccess}, true
+			}
+		}
+		if auth.enabled {
+			if validSession(sessionToken(r)) {
+				return &principal{name: "admin", access: allowAllAccess}, true
+			}
+			return nil, false
+		}
+		if apiToken == "" {
+			return &principal{name: "", access: allowAllAccess}, true
+		}
+		return nil, false
+	default:
+		return &principal{name: "", access: allowAllAccess}, true
 	}
-	if auth.enabled {
-		return validSession(sessionToken(r))
-	}
-	// No login and no token configured: the API is as open as the UI.
-	return apiToken == ""
 }
 
 func requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !apiAuthorized(r) {
+		p, ok := apiAuthorized(r)
+		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="logvault"`)
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized: send Authorization: Bearer <API_TOKEN>")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized: send Authorization: Bearer <token>")
 			return
 		}
+		r = r.WithContext(withPrincipal(r.Context(), p))
 		next(w, r)
 	}
 }

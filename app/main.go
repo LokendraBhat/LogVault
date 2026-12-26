@@ -45,9 +45,18 @@ func p(path string) string {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "agent" {
-		runAgent()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "agent":
+			runAgent()
+			return
+		case "hash-password":
+			runHashPassword()
+			return
+		case "new-token":
+			runNewToken()
+			return
+		}
 	}
 
 	port := getEnv("PORT", "8080")
@@ -92,23 +101,39 @@ func main() {
 		}
 	}
 
-	user := os.Getenv("AUTH_USER")
-	pass := os.Getenv("AUTH_PASSWORD")
-	if user != "" && pass != "" {
-		auth = authConfig{enabled: true, username: user, password: pass}
-		fmt.Println("Auth enabled — login page active")
+	if rbacFile := os.Getenv("RBAC_FILE"); rbacFile != "" {
+		if err := loadRBAC(rbacFile); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid RBAC_FILE: %v\n", err)
+			os.Exit(1)
+		}
+		authModeCurrent = authModeRBAC
+		auth = authConfig{enabled: true}
+		apiToken = ""
+		if os.Getenv("AUTH_USER") != "" || os.Getenv("AUTH_PASSWORD") != "" || os.Getenv("API_TOKEN") != "" {
+			fmt.Println("RBAC_FILE set — ignoring AUTH_USER, AUTH_PASSWORD, and API_TOKEN")
+		}
+		fmt.Printf("RBAC enabled — %d users loaded\n", len(rbac.users))
 	} else {
-		fmt.Println("Auth disabled — set AUTH_USER and AUTH_PASSWORD to enable")
-	}
+		user := os.Getenv("AUTH_USER")
+		pass := os.Getenv("AUTH_PASSWORD")
+		if user != "" && pass != "" {
+			authModeCurrent = authModeLegacy
+			auth = authConfig{enabled: true, username: user, password: pass}
+			fmt.Println("Auth enabled — login page active")
+		} else {
+			authModeCurrent = authModeOpen
+			fmt.Println("Auth disabled — set AUTH_USER and AUTH_PASSWORD to enable")
+		}
 
-	apiToken = os.Getenv("API_TOKEN")
-	switch {
-	case apiToken != "":
-		fmt.Println("API/MCP enabled — bearer token required (API_TOKEN)")
-	case auth.enabled:
-		fmt.Println("API/MCP enabled — browser session only; set API_TOKEN for AI/script access")
-	default:
-		fmt.Println("API/MCP enabled — no auth (set API_TOKEN to require a bearer token)")
+		apiToken = os.Getenv("API_TOKEN")
+		switch {
+		case apiToken != "":
+			fmt.Println("API/MCP enabled — bearer token required (API_TOKEN)")
+		case auth.enabled:
+			fmt.Println("API/MCP enabled — browser session only; set API_TOKEN for AI/script access")
+		default:
+			fmt.Println("API/MCP enabled — no auth (set API_TOKEN to require a bearer token)")
+		}
 	}
 
 	if v := os.Getenv("MAX_LOGIN_ATTEMPTS"); v != "" {
@@ -163,7 +188,13 @@ func main() {
 	mux.HandleFunc(p("/logo"), logoHandler)
 
 	fmt.Printf("LogVault running on :%s — serving %s\n", port, logsDir)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
 		os.Exit(1)
 	}

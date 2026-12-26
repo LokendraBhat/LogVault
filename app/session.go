@@ -10,7 +10,10 @@ import (
 
 // ── Session store ─────────────────────────────────────────────────────────────
 
-type session struct{ createdAt time.Time }
+type session struct {
+	createdAt time.Time
+	username  string
+}
 
 var (
 	sessions   = map[string]session{}
@@ -35,7 +38,7 @@ func sweepExpiredSessionsLocked(now time.Time) {
 	}
 }
 
-func newSession() (string, error) {
+func newSession(username string) (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
@@ -44,25 +47,30 @@ func newSession() (string, error) {
 	now := time.Now()
 	sessionsMu.Lock()
 	sweepExpiredSessionsLocked(now)
-	sessions[token] = session{createdAt: now}
+	sessions[token] = session{createdAt: now, username: username}
 	sessionsMu.Unlock()
 	return token, nil
 }
 
-func validSession(token string) bool {
+func sessionForToken(token string) (session, bool) {
 	sessionsMu.Lock()
 	defer sessionsMu.Unlock()
 	now := time.Now()
 	sweepExpiredSessionsLocked(now)
 	s, ok := sessions[token]
 	if !ok {
-		return false
+		return session{}, false
 	}
 	if now.Sub(s.createdAt) > sessionTTL {
 		delete(sessions, token)
-		return false
+		return session{}, false
 	}
-	return true
+	return s, true
+}
+
+func validSession(token string) bool {
+	_, ok := sessionForToken(token)
+	return ok
 }
 
 func deleteSession(token string) {

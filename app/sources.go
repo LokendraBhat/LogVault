@@ -166,24 +166,119 @@ func searchLogs(ctx context.Context, rawPath string, opt SearchOptions) (*Search
 }
 
 func listSourceLogs(ctx context.Context, source, rel string, recursive, withTimes bool) (*ListResult, error) {
+	access := accessFromContext(ctx)
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return listLocalLogs(rel, recursive, withTimes)
+		return listLocalLogs(rel, recursive, withTimes, access)
 	}
-	res, err := remoteList(ctx, source, rel, recursive, withTimes)
+	if !access.HasSource(source) {
+		return nil, errOutside
+	}
+	if scope, ok := access.ScopeFor(source, rel); ok {
+		res, err := remoteList(ctx, source, rel, recursive, withTimes, scope)
+		if err != nil {
+			return nil, err
+		}
+		qualifyListResult(source, res)
+		return res, nil
+	}
+	prefixes := access.PrefixesUnder(source, rel)
+	if len(prefixes) == 0 {
+		return nil, errOutside
+	}
+	if recursive {
+		merged := &ListResult{Path: rel, Entries: []APIEntry{}}
+		for _, p := range prefixes {
+			res, err := remoteList(ctx, source, p, true, withTimes, p)
+			if err != nil {
+				return nil, err
+			}
+			merged.Entries = append(merged.Entries, res.Entries...)
+			if len(merged.Entries) >= maxListEntries {
+				merged.Truncated = true
+				merged.Entries = merged.Entries[:maxListEntries]
+				break
+			}
+		}
+		qualifyListResult(source, merged)
+		return merged, nil
+	}
+	cleanRel, err := cleanRelPath(rel)
 	if err != nil {
-		return nil, err
+		return nil, errOutside
+	}
+	seen := map[string]bool{}
+	var order []string
+	exactGrant := map[string]string{}
+	for _, p := range prefixes {
+		if cleanRel != "" && !strings.HasPrefix(p, cleanRel+"/") {
+			continue
+		}
+		rest := p
+		if cleanRel != "" {
+			rest = strings.TrimPrefix(p, cleanRel+"/")
+		}
+		if rest == "" {
+			continue
+		}
+		child := strings.SplitN(rest, "/", 2)[0]
+		if !seen[child] {
+			seen[child] = true
+			order = append(order, child)
+		}
+		childPath := child
+		if cleanRel != "" {
+			childPath = cleanRel + "/" + child
+		}
+		if p == childPath {
+			exactGrant[childPath] = p
+		}
+	}
+	res := &ListResult{Path: cleanRel, Entries: []APIEntry{}}
+	for _, child := range order {
+		childPath := child
+		if cleanRel != "" {
+			childPath = cleanRel + "/" + child
+		}
+		e := APIEntry{Path: childPath, Name: child, Type: "dir"}
+		if scope, exact := exactGrant[childPath]; exact {
+			if st, err := remoteStat(ctx, source, childPath, scope); err == nil {
+				e.Modified = st.Modified
+				if !st.IsDir {
+					e.Type = "file"
+					e.Size = st.Size
+					e.Compressed = strings.HasSuffix(child, ".gz")
+				}
+			}
+		}
+		res.Entries = append(res.Entries, e)
 	}
 	qualifyListResult(source, res)
 	return res, nil
 }
 
+func remoteExactScope(ctx context.Context, source, rel string) (clean, scope string, err error) {
+	clean, err = cleanRelPath(rel)
+	if err != nil {
+		return "", "", errOutside
+	}
+	scope, ok := accessFromContext(ctx).ScopeFor(source, clean)
+	if !ok {
+		return "", "", errOutside
+	}
+	return clean, scope, nil
+}
+
 func readSourceLog(ctx context.Context, source, rel string, o ReadOptions) (*ReadResult, error) {
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return readLocalLog(rel, o)
+		return readLocalLog(rel, o, accessFromContext(ctx))
 	}
-	res, err := remoteRead(ctx, source, rel, o)
+	clean, scope, err := remoteExactScope(ctx, source, rel)
+	if err != nil {
+		return nil, err
+	}
+	res, err := remoteRead(ctx, source, clean, o, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -192,16 +287,81 @@ func readSourceLog(ctx context.Context, source, rel string, o ReadOptions) (*Rea
 }
 
 func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions) (*SearchResult, error) {
+	access := accessFromContext(ctx)
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return searchLocalLogs(rel, opt)
+		return searchLocalLogs(rel, opt, access)
 	}
-	res, err := remoteSearch(ctx, source, rel, opt)
+	if !access.HasSource(source) {
+		return nil, errOutside
+	}
+	if scope, ok := access.ScopeFor(source, rel); ok {
+		res, err := remoteSearch(ctx, source, rel, opt, scope)
+		if err != nil {
+			return nil, err
+		}
+		qualifySearchResult(source, res)
+		return res, nil
+	}
+	cleanRel, err := cleanRelPath(rel)
 	if err != nil {
-		return nil, err
+		return nil, errOutside
 	}
-	qualifySearchResult(source, res)
-	return res, nil
+	prefixes := access.PrefixesUnder(source, cleanRel)
+	if len(prefixes) == 0 {
+		return nil, errOutside
+	}
+	sort.Slice(prefixes, func(i, j int) bool { return len(prefixes[i]) < len(prefixes[j]) })
+	var roots []string
+	for _, p := range prefixes {
+		covered := false
+		for _, r := range roots {
+			if p == r || strings.HasPrefix(p, r+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			roots = append(roots, p)
+		}
+	}
+	desired := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
+	merged := &SearchResult{Query: opt.Query, Path: cleanRel, Matches: []SearchMatch{}}
+	seen := map[string]bool{}
+	for _, p := range roots {
+		remaining := desired - len(merged.Matches)
+		if remaining <= 0 {
+			merged.Truncated = true
+			break
+		}
+		o := opt
+		o.Limit = remaining
+		res, err := remoteSearch(ctx, source, p, o, p)
+		if err != nil {
+			return nil, err
+		}
+		merged.FilesScanned += res.FilesScanned
+		merged.FilesSkipped += res.FilesSkipped
+		merged.Truncated = merged.Truncated || res.Truncated
+		for _, m := range res.Matches {
+			key := m.Path + "\x00" + strconv.Itoa(m.Line)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if len(merged.Matches) >= desired {
+				merged.Truncated = true
+				break
+			}
+			merged.Matches = append(merged.Matches, m)
+		}
+		if len(merged.Matches) >= desired {
+			merged.Truncated = true
+			break
+		}
+	}
+	qualifySearchResult(source, merged)
+	return merged, nil
 }
 
 // ── Remote client ────────────────────────────────────────────────────────────
@@ -267,11 +427,14 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 	return nil
 }
 
-func remoteList(ctx context.Context, source, rel string, recursive, withTimes bool) (*ListResult, error) {
+func remoteList(ctx context.Context, source, rel string, recursive, withTimes bool, scope string) (*ListResult, error) {
 	q := url.Values{}
 	q.Set("path", rel)
 	q.Set("recursive", strconv.FormatBool(recursive))
 	q.Set("time_range", strconv.FormatBool(withTimes))
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	var res ListResult
 	if err := remoteJSON(ctx, source, "/v1/files", q, &res); err != nil {
 		return nil, err
@@ -279,7 +442,7 @@ func remoteList(ctx context.Context, source, rel string, recursive, withTimes bo
 	return &res, nil
 }
 
-func remoteRead(ctx context.Context, source, rel string, o ReadOptions) (*ReadResult, error) {
+func remoteRead(ctx context.Context, source, rel string, o ReadOptions, scope string) (*ReadResult, error) {
 	q := url.Values{}
 	q.Set("path", rel)
 	q.Set("offset", strconv.Itoa(o.Offset))
@@ -288,6 +451,9 @@ func remoteRead(ctx context.Context, source, rel string, o ReadOptions) (*ReadRe
 	q.Set("from", o.From)
 	q.Set("to", o.To)
 	q.Set("cursor", strconv.FormatInt(o.Cursor, 10))
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	var res ReadResult
 	if err := remoteJSON(ctx, source, "/v1/read", q, &res); err != nil {
 		return nil, err
@@ -295,7 +461,7 @@ func remoteRead(ctx context.Context, source, rel string, o ReadOptions) (*ReadRe
 	return &res, nil
 }
 
-func remoteSearch(ctx context.Context, source, rel string, opt SearchOptions) (*SearchResult, error) {
+func remoteSearch(ctx context.Context, source, rel string, opt SearchOptions, scope string) (*SearchResult, error) {
 	q := url.Values{}
 	q.Set("path", rel)
 	q.Set("q", opt.Query)
@@ -306,6 +472,9 @@ func remoteSearch(ctx context.Context, source, rel string, opt SearchOptions) (*
 	q.Set("glob", opt.FileGlob)
 	q.Set("from", opt.From)
 	q.Set("to", opt.To)
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	var res SearchResult
 	if err := remoteJSON(ctx, source, "/v1/search", q, &res); err != nil {
 		return nil, err
@@ -320,9 +489,12 @@ type remoteStatResult struct {
 	IsDir    bool   `json:"is_dir"`
 }
 
-func remoteStat(ctx context.Context, source, rel string) (*remoteStatResult, error) {
+func remoteStat(ctx context.Context, source, rel, scope string) (*remoteStatResult, error) {
 	q := url.Values{}
 	q.Set("path", rel)
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	var res remoteStatResult
 	if err := remoteJSON(ctx, source, "/v1/stat", q, &res); err != nil {
 		return nil, err
@@ -330,13 +502,16 @@ func remoteStat(ctx context.Context, source, rel string) (*remoteStatResult, err
 	return &res, nil
 }
 
-func remoteDownloadRequest(ctx context.Context, source, rel, rangeHeader string) (*http.Response, error) {
+func remoteDownloadRequest(ctx context.Context, source, rel, rangeHeader, scope string) (*http.Response, error) {
 	src, err := remoteSourceOrErr(source)
 	if err != nil {
 		return nil, err
 	}
 	q := url.Values{}
 	q.Set("path", rel)
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.apiBase+"/v1/download?"+q.Encode(), nil)
 	if err != nil {
 		return nil, errRemoteUnavailable
@@ -357,7 +532,7 @@ func remoteDownloadRequest(ctx context.Context, source, rel, rangeHeader string)
 	return resp, nil
 }
 
-func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel string) {
+func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope string) {
 	src, err := remoteSourceOrErr(source)
 	if err != nil {
 		httpLogError(w, r, err)
@@ -370,6 +545,9 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel string)
 	}
 	q := url.Values{}
 	q.Set("path", rel)
+	if scope != "" {
+		q.Set("scope", scope)
+	}
 	if v := r.URL.Query().Get("n"); v != "" {
 		q.Set("n", v)
 	}

@@ -22,6 +22,7 @@
 - 🤖 Built-in **MCP server** (`/mcp`) so AI assistants can list, tail, and search logs
 - 🔌 Read-only **JSON API** (`/api/files`, `/api/read`, `/api/search`) with bearer-token auth
 - 🌍 **Multi-host sources**: deploy the read-only LogVault agent on each worker and browse all hosts from one central UI/API/MCP
+- 👥 Optional **per-user RBAC** with flat groups, folder grants, PBKDF2 password hashes, and per-user API/MCP tokens
 
 ---
 
@@ -260,7 +261,11 @@ All internal links, redirects, breadcrumbs, form actions, and cookie paths are a
 
 ## Authentication
 
-Authentication is **disabled by default**. Set both env vars to enable the login page:
+Authentication is **disabled by default**. There are two ways to enable it: legacy single-user env auth, or per-user RBAC with a JSON file. When `RBAC_FILE` is set, it takes precedence and `AUTH_USER`, `AUTH_PASSWORD`, and `API_TOKEN` are ignored.
+
+### Legacy single-user login
+
+Set both env vars to enable the login page:
 
 ```yaml
 environment:
@@ -268,10 +273,50 @@ environment:
   AUTH_PASSWORD: "your-secret-password"
 ```
 
+### RBAC (users, groups, tokens)
+
+Set `RBAC_FILE=/app/rbac.json` and mount the file. Passwords and API tokens are stored only as hashes.
+
+Generate hashes with the same binary:
+
+```bash
+printf 'your-password\n' | docker run --rm -i ghcr.io/tspry/logvault:latest hash-password
+docker run --rm ghcr.io/tspry/logvault:latest new-token
+```
+
+`new-token` prints the token once and its `sha256` for the JSON file. Example:
+
+```json
+{
+  "groups": {
+    "admins": {"allow": ["*"]},
+    "web-team": {"allow": ["local:/api", "local:/team-a", "web-01:/nginx"]},
+    "nginx": {"allow": ["web-01:/nginx"]}
+  },
+  "users": {
+    "admin": {"password_hash": "pbkdf2-sha256$600000$<salt>$<hash>", "groups": ["admins"]},
+    "alice": {
+      "password_hash": "pbkdf2-sha256$600000$<salt>$<hash>",
+      "groups": ["web-team"],
+      "allow": ["local:/notes"],
+      "tokens": [{"name": "laptop", "sha256": "<64-char sha256 hex>"}]
+    }
+  }
+}
+```
+
+- Effective grants are `user.allow` plus all listed groups' `allow`.
+- Grant forms: `"*"` (everything), `"source:*"` (whole source), `"source:/folder"` (folder subtree). `local` is the local log root; remote agent IDs come from `SOURCES_FILE`. Prefix matching is folder-boundary aware (`/api` does not match `/api2`).
+- Missing grants mean no access (deny by default). Users without grants see nothing.
+- Changes require a container restart; in-memory sessions reset. Invalid or unknown config fails startup.
+- Per-user tokens work as `Authorization: Bearer <token>` on `/api/*` and `/mcp` and inherit that user's permissions. In RBAC mode the legacy global `API_TOKEN` is ignored.
+- Permissions are enforced across the UI, downloads, live tail, JSON API, MCP tools, and remote agent scopes, including symlinks that point outside a granted folder.
+
 | Behaviour | Detail |
 | --- | --- |
 | Auth disabled | All pages accessible without login |
-| Auth enabled | Login page shown on first visit |
+| Legacy auth enabled | Single login user via env vars |
+| RBAC enabled | Per-user login + API tokens, folder grants via groups |
 | Session TTL | 8 hours by default, configurable via `SESSION_TTL_HOURS` (in-memory, resets on container restart) |
 
 ---
@@ -307,15 +352,16 @@ Configuration is via environment variables plus optional `SOURCES_FILE` JSON.
 | --- | --- | --- |
 | `BASE_PATH` | _(unset)_ | URL prefix for reverse proxy (e.g. `/logvault`). No trailing slash. |
 | `SOURCES_FILE` | _(unset)_ | JSON file defining remote LogVault agents, e.g. `{"web-01":{"url":"https://web-01:9090","token":"..."}}`. When unset, only the local source exists. |
-| `AUTH_USER` | _(unset)_ | Username for login. Auth disabled if blank. |
-| `AUTH_PASSWORD` | _(unset)_ | Password for login. Auth disabled if blank. |
+| `RBAC_FILE` | _(unset)_ | JSON file enabling per-user/group folder permissions and per-user tokens. When set, overrides `AUTH_USER`/`AUTH_PASSWORD`/`API_TOKEN`. |
+| `AUTH_USER` | _(unset)_ | Username for legacy single-user login. Auth disabled if blank. Ignored when `RBAC_FILE` is set. |
+| `AUTH_PASSWORD` | _(unset)_ | Password for legacy single-user login. Auth disabled if blank. Ignored when `RBAC_FILE` is set. |
 | `PORT` | `8080` | Port the server listens on. |
 | `LOGO_URL` | _(unset)_ | Image URL or `data:` URI to use as the logo instead of the default icon. Shown on the login page, navbar, tail, and viewer pages. Ignored if `LOGO_PATH` is also set. |
 | `LOGO_PATH` | _(unset)_ | Path to a logo file mounted into the container (e.g. `/app/logo.png`). Served publicly at `/logo`; takes priority over `LOGO_URL`. |
 | `SESSION_TTL_HOURS` | `8` | Session lifetime in hours before requiring re-login. |
-| `MAX_LOGIN_ATTEMPTS` | `5` | Failed login attempts (global, not per-IP/user) before login is blocked entirely. |
-| `LOGIN_LOCKOUT_HOURS` | `24` | How long login stays blocked after hitting `MAX_LOGIN_ATTEMPTS`. Resets on restart. |
-| `API_TOKEN` | _(unset)_ | Bearer token for `/api/*` and `/mcp`. See [AI Access](#ai-access-mcp-server). |
+| `MAX_LOGIN_ATTEMPTS` | `5` | Failed login attempts per username before that account is temporarily locked. |
+| `LOGIN_LOCKOUT_HOURS` | `24` | How long a locked username stays blocked after hitting `MAX_LOGIN_ATTEMPTS`. Resets on restart. |
+| `API_TOKEN` | _(unset)_ | Legacy global bearer token for `/api/*` and `/mcp`. Ignored when `RBAC_FILE` is set. See [AI Access](#ai-access-mcp-server). |
 | `TZ` | `UTC` | Timezone for log timestamps without a zone and for `from`/`to` like `06:00`. Zone data is built in. |
 | `LOGS_DIR` | `/app/logs` | Log root directory. Only needed when running the binary outside Docker. |
 
@@ -353,7 +399,9 @@ This makes each service appear as a top-level folder in the browser.
 - No shell or OS utilities inside the final image — minimal attack surface; the container runs as non-root (`USER 65532:65532`)
 - Session tokens are 16-byte cryptographically random hex strings
 - Session cookie is `HttpOnly` and `SameSite=Lax`; serve over HTTPS and set the `Secure` flag at the reverse proxy
-- Login credentials and the API token are compared in constant time
+- Login credentials and the legacy API token are compared in constant time
+- RBAC mode stores PBKDF2 password hashes and SHA-256 token hashes only; permissions are default-deny and enforced before files are opened, including symlink targets
+- Remote agents accept only a bearer token, expose read-only endpoints, and support per-request `scope` prefixes so central RBAC restrictions hold inside each agent's log root
 - API and MCP are strictly read-only
 - `/mcp` does not restrict browser `Origin` headers; protect it with `API_TOKEN` / login auth and keep it behind your reverse proxy
 

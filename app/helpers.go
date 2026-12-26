@@ -25,10 +25,10 @@ func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// resolveUI resolves a URL-supplied relative log path and writes the error
-// response if it is invalid/outside the log root.
+// resolveUI resolves a URL-supplied relative log path, checks RBAC access
+// against the canonical target, and writes the error response on failure.
 func resolveUI(w http.ResponseWriter, r *http.Request, name string) (string, bool) {
-	fp, err := resolveLogPath(name)
+	_, fp, err := resolveLocalAuthorized(name, accessFromRequest(r), false)
 	if err != nil {
 		httpLogError(w, r, err)
 		return "", false
@@ -51,15 +51,29 @@ func formatSize(bytes int64) string {
 
 // listDir reads dir under logsRoot and returns a sorted slice of EntryView.
 // relBase is the path relative to logsDir (used to build URLs).
-func listDir(root *os.Root, relDir string, relBase string) ([]EntryView, error) {
+func listDir(root *os.Root, relDir string, relBase string, access *Access) ([]EntryView, error) {
+	if access == nil {
+		access = allowAllAccess
+	}
 	entries, err := fs.ReadDir(root.FS(), relDir)
 	if err != nil {
 		return nil, err
 	}
 	var result []EntryView
 	for _, e := range entries {
-		info, err := root.Stat(path.Join(relDir, e.Name()))
+		childLex := path.Join(relDir, e.Name())
+		canon, err := canonicalLocalRel(root, childLex)
 		if err != nil {
+			continue
+		}
+		if !access.AllowsOrAncestor(localSource, canon) {
+			continue
+		}
+		info, err := root.Stat(relRoot(canon))
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() && !access.Allows(localSource, canon) {
 			continue
 		}
 		rel := e.Name()

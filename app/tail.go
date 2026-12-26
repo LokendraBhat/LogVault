@@ -41,7 +41,13 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 		filePath = logsDir + "/" + rel
 		qualified = rel
 	} else {
-		st, err := remoteStat(r.Context(), source, rel)
+		clean, scope, err := remoteExactScope(r.Context(), source, rel)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		rel = clean
+		st, err := remoteStat(r.Context(), source, rel, scope)
 		if err != nil {
 			httpLogError(w, r, err)
 			return
@@ -149,7 +155,12 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	source, rel := splitSourcePath(name)
 	rel = strings.TrimLeft(rel, "/")
 	if source != localSource {
-		remoteTailProxy(w, r, source, rel)
+		clean, scope, err := remoteExactScope(r.Context(), source, rel)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		remoteTailProxy(w, r, source, clean, scope)
 		return
 	}
 
