@@ -423,10 +423,10 @@ type ListResult struct {
 	Truncated bool       `json:"truncated,omitempty"`
 }
 
-// listLogs lists a directory. With recursive=true it walks the whole subtree
+// listLocalLogs lists a directory. With recursive=true it walks the whole subtree
 // and returns files only. With withTimes=true each file gets the timestamps of
 // its first and last log line, to find which (rotated) file covers a period.
-func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
+func listLocalLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
 	dir, err := resolveLogPath(rel)
 	if err != nil {
 		return nil, err
@@ -560,11 +560,11 @@ func trimLine(b []byte) string {
 	return string(b)
 }
 
-// readLog returns lines from a file:
+// readLocalLog returns lines from a file:
 //   - tail > 0: the last N lines (of the file, or of the from/to range)
 //   - from/to:  entries in that time range, limit per call, continue via cursor
 //   - otherwise `limit` lines starting at 1-based line `offset`
-func readLog(rel string, o ReadOptions) (*ReadResult, error) {
+func readLocalLog(rel string, o ReadOptions) (*ReadResult, error) {
 	fp, err := resolveLogPath(rel)
 	if err != nil {
 		return nil, err
@@ -703,9 +703,9 @@ type SearchOptions struct {
 	From, To      string // optional time range
 }
 
-// searchLogs greps a file, or every file under a directory, for a keyword or
+// searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
-func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
+func searchLocalLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 	if opt.Query == "" {
 		return nil, errors.New("query is required")
 	}

@@ -55,10 +55,3 @@ services:
       # Used when log lines have no zone and for times like from="06:00".
       #TZ: "Asia/Kathmandu"
     restart: unless-stopped
-    healthcheck:
-      # scratch image has no shell/wget — binary checks its own /health
-      test: ["CMD", "/logvault", "-healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 5s

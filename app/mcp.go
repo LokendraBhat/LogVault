@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -153,7 +154,7 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, rerr := mcpDispatch(req)
+	result, rerr := mcpDispatch(r.Context(), req)
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
 	if rerr != nil {
 		resp.Error = rerr
@@ -171,7 +172,7 @@ func writeRPC(w http.ResponseWriter, resp rpcResponse) {
 	enc.Encode(resp)
 }
 
-func mcpDispatch(req rpcRequest) (any, *rpcError) {
+func mcpDispatch(ctx context.Context, req rpcRequest) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -205,7 +206,7 @@ func mcpDispatch(req rpcRequest) (any, *rpcError) {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{-32602, "invalid params"}
 		}
-		return mcpCallTool(p.Name, p.Arguments)
+		return mcpCallTool(ctx, p.Name, p.Arguments)
 	default:
 		return nil, &rpcError{-32601, "method not found: " + req.Method}
 	}
@@ -213,7 +214,7 @@ func mcpDispatch(req rpcRequest) (any, *rpcError) {
 
 // mcpCallTool runs a tool. Tool failures are reported in-band (isError) so the
 // model can see and react to them, per the MCP spec.
-func mcpCallTool(name string, raw json.RawMessage) (any, *rpcError) {
+func mcpCallTool(ctx context.Context, name string, raw json.RawMessage) (any, *rpcError) {
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = json.RawMessage("{}")
 	}
@@ -229,7 +230,7 @@ func mcpCallTool(name string, raw json.RawMessage) (any, *rpcError) {
 			TimeRange bool   `json:"time_range"`
 		}
 		if err = json.Unmarshal(raw, &a); err == nil {
-			out, err = listLogs(a.Path, a.Recursive, a.TimeRange)
+			out, err = listLogs(ctx, a.Path, a.Recursive, a.TimeRange)
 		}
 	case "read_log":
 		var a struct {
@@ -245,7 +246,7 @@ func mcpCallTool(name string, raw json.RawMessage) (any, *rpcError) {
 			if a.Path == "" {
 				err = fmt.Errorf("path is required")
 			} else {
-				out, err = readLog(a.Path, ReadOptions{
+				out, err = readLog(ctx, a.Path, ReadOptions{
 					Offset: a.Offset, Limit: a.Limit, Tail: a.Tail, From: a.From, To: a.To, Cursor: a.Cursor,
 				})
 			}
@@ -263,7 +264,7 @@ func mcpCallTool(name string, raw json.RawMessage) (any, *rpcError) {
 			To            string `json:"to"`
 		}
 		if err = json.Unmarshal(raw, &a); err == nil {
-			out, err = searchLogs(a.Path, SearchOptions{
+			out, err = searchLogs(ctx, a.Path, SearchOptions{
 				Query: a.Query, Regex: a.Regex, CaseSensitive: a.CaseSensitive,
 				Context: a.Context, Limit: a.Limit, FileGlob: a.FileGlob,
 				From: a.From, To: a.To,

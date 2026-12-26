@@ -72,6 +72,8 @@ func logErrStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errRemoteUnavailable):
+		return http.StatusBadGateway
 	default:
 		return http.StatusBadRequest
 	}
@@ -101,7 +103,7 @@ func apiFilesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	res, err := listLogs(q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"))
+	res, err := listLogs(r.Context(), q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"))
 	if err != nil {
 		writeJSONError(w, logErrStatus(err), err.Error())
 		return
@@ -119,7 +121,7 @@ func apiReadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
-	res, err := readLog(q.Get("path"), ReadOptions{
+	res, err := readLog(r.Context(), q.Get("path"), ReadOptions{
 		Offset: qInt(q, "offset"),
 		Limit:  qInt(q, "limit"),
 		Tail:   qInt(q, "tail"),
@@ -139,7 +141,7 @@ func apiSearchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	res, err := searchLogs(q.Get("path"), SearchOptions{
+	res, err := searchLogs(r.Context(), q.Get("path"), SearchOptions{
 		Query:         q.Get("q"),
 		Regex:         qBool(q, "regex"),
 		CaseSensitive: qBool(q, "case_sensitive"),

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -14,9 +15,12 @@ import (
 
 // httpLogError writes the standard error response for a log path failure.
 func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
-	if err == errOutside {
+	switch {
+	case errors.Is(err, errOutside):
 		http.Error(w, "Access denied", http.StatusForbidden)
-	} else {
+	case errors.Is(err, errRemoteUnavailable):
+		http.Error(w, "Remote source unavailable", http.StatusBadGateway)
+	default:
 		http.NotFound(w, r)
 	}
 }

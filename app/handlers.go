@@ -7,45 +7,88 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"time"
 )
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
+func entryViewsFromAPI(entries []APIEntry) []EntryView {
+	views := make([]EntryView, 0, len(entries))
+	for _, e := range entries {
+		ev := EntryView{
+			Name:     e.Name,
+			IsDir:    e.Type == "dir",
+			Modified: e.Modified,
+		}
+		if ev.IsDir {
+			ev.BrowseURL = p("/browse/" + e.Path)
+		} else {
+			ev.Size = formatSize(e.Size)
+			ev.SizeBytes = e.Size
+			ev.DownloadURL = p("/download/" + e.Path)
+			ev.TailURL = p("/tail/" + e.Path)
+			ev.ViewURL = p("/view/" + e.Path)
+		}
+		views = append(views, ev)
+	}
+	return views
+}
+
 func browseHandler(w http.ResponseWriter, r *http.Request) {
 	subPath := strings.TrimPrefix(r.URL.Path, p("/browse/"))
 	subPath = strings.Trim(subPath, "/")
+	source, rel := splitSourcePath(subPath)
+	rel = strings.TrimLeft(rel, "/")
 
-	targetDir, ok := resolveUI(w, r, subPath)
-	if !ok {
-		return
-	}
+	var entries []EntryView
+	if source == localSource {
+		subPath = rel
+		targetDir, ok := resolveUI(w, r, rel)
+		if !ok {
+			return
+		}
+		logRoot, err := openLogsRoot()
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		defer logRoot.Close()
+		relDir, err := relFromAbs(targetDir)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		info, err := logRoot.Stat(relDir)
+		if err != nil {
+			httpLogError(w, r, mapRootErr(err))
+			return
+		}
+		if !info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
 
-	logRoot, err := openLogsRoot()
-	if err != nil {
-		httpLogError(w, r, err)
-		return
-	}
-	defer logRoot.Close()
-	relDir, err := relFromAbs(targetDir)
-	if err != nil {
-		httpLogError(w, r, err)
-		return
-	}
-	info, err := logRoot.Stat(relDir)
-	if err != nil {
-		httpLogError(w, r, mapRootErr(err))
-		return
-	}
-	if !info.IsDir() {
-		http.NotFound(w, r)
-		return
-	}
-
-	entries, err := listDir(logRoot, relDir, subPath)
-	if err != nil {
-		entries = []EntryView{}
+		entries, err = listDir(logRoot, relDir, subPath)
+		if err != nil {
+			entries = []EntryView{}
+		}
+		if subPath == "" {
+			for _, id := range remoteSourceOrder {
+				entries = append(entries, EntryView{
+					Name:      id + ":",
+					IsDir:     true,
+					BrowseURL: p("/browse/" + id + ":/"),
+				})
+			}
+		}
+	} else {
+		res, err := listSourceLogs(r.Context(), source, rel, false, false)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		entries = entryViewsFromAPI(res.Entries)
 	}
 
 	data := PageData{
@@ -66,12 +109,34 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 
 func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, p("/download/"))
-	if name == "" {
+	source, rel := splitSourcePath(name)
+	rel = strings.TrimLeft(rel, "/")
+	if rel == "" {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
 
-	fp, ok := resolveUI(w, r, name)
+	if source != localSource {
+		resp, err := remoteDownloadRequest(r.Context(), source, rel, "")
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			httpLogError(w, r, errRemoteUnavailable)
+			return
+		}
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			w.Header().Set("Content-Length", cl)
+		}
+		io.Copy(w, resp.Body)
+		return
+	}
+
+	fp, ok := resolveUI(w, r, rel)
 	if !ok {
 		return
 	}
@@ -88,25 +153,79 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(name)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
 	io.Copy(w, f)
 }
 
+func renderViewPage(w http.ResponseWriter, name, filePath string, raw []byte, truncated bool) {
+	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lineCount := strings.Count(content, "\n") + 1
+	if strings.HasSuffix(content, "\n") {
+		lineCount--
+	}
+
+	contentJSON, _ := json.Marshal(content)
+
+	data := ViewPageData{
+		FileName:    filepath.Base(name),
+		FilePath:    filePath,
+		ContentJSON: template.JS(contentJSON),
+		LineCount:   lineCount,
+		Truncated:   truncated,
+		DownloadURL: p("/download/" + filePath),
+		BrowseURL:   browseURLFromFilePath(filePath),
+		AuthEnabled: auth.enabled,
+		LogoutAction: p("/logout"),
+		LogoURL:      logoURL,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	viewerTmpl.Execute(w, data)
+}
+
 func viewHandler(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, p("/view/"))
-	if name == "" {
+	source, rel := splitSourcePath(name)
+	rel = strings.TrimLeft(rel, "/")
+	if rel == "" {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
 
-	fp, ok := resolveUI(w, r, name)
+	const maxBytes = 5 * 1024 * 1024 // 5 MB
+
+	if source != localSource {
+		resp, err := remoteDownloadRequest(r.Context(), source, rel, fmt.Sprintf("bytes=-%d", maxBytes))
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		if err != nil {
+			httpLogError(w, r, errRemoteUnavailable)
+			return
+		}
+		truncated := false
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			if i := strings.LastIndex(cr, "/"); i >= 0 {
+				if total, err := strconv.ParseInt(cr[i+1:], 10, 64); err == nil && total > int64(len(raw)) {
+					truncated = true
+				}
+			}
+		} else if resp.ContentLength > int64(len(raw)) {
+			truncated = true
+		}
+		renderViewPage(w, rel, qualifyPath(source, rel), raw, truncated)
+		return
+	}
+
+	fp, ok := resolveUI(w, r, rel)
 	if !ok {
 		return
 	}
 
-	const maxBytes = 5 * 1024 * 1024 // 5 MB
 	f, fi, err := openLogHandle(fp)
 	if err != nil {
 		httpLogError(w, r, err)
@@ -123,29 +242,7 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 		f.Seek(-maxBytes, io.SeekEnd)
 	}
 	raw, _ := io.ReadAll(f)
-
-	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	lineCount := strings.Count(content, "\n") + 1
-	if strings.HasSuffix(content, "\n") {
-		lineCount--
-	}
-
-	contentJSON, _ := json.Marshal(content)
-
-	data := ViewPageData{
-		FileName:     filepath.Base(name),
-		FilePath:     logsDir + "/" + name,
-		ContentJSON:  template.JS(contentJSON),
-		LineCount:    lineCount,
-		Truncated:    truncated,
-		DownloadURL:  p("/download/" + name),
-		BrowseURL:    browseURLFromFilePath(name),
-		AuthEnabled:  auth.enabled,
-		LogoutAction: p("/logout"),
-		LogoURL:      logoURL,
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	viewerTmpl.Execute(w, data)
+	renderViewPage(w, rel, logsDir+"/"+rel, raw, truncated)
 }
 
 func logoHandler(w http.ResponseWriter, r *http.Request) {
@@ -154,9 +251,4 @@ func logoHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(w, r, logoPath)
-}
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"status":"ok","time":"%s"}`, time.Now().UTC().Format(time.RFC3339))
 }

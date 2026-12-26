@@ -23,26 +23,46 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
+	source, rel := splitSourcePath(name)
+	rel = strings.TrimLeft(rel, "/")
 
-	fp, ok := resolveUI(w, r, name)
-	if !ok {
-		return
+	var fileName, filePath, qualified string
+	if source == localSource {
+		fp, ok := resolveUI(w, r, rel)
+		if !ok {
+			return
+		}
+		fi, err := statLogHandle(fp)
+		if err != nil || fi.IsDir() {
+			httpLogError(w, r, err)
+			return
+		}
+		fileName = filepath.Base(rel)
+		filePath = logsDir + "/" + rel
+		qualified = rel
+	} else {
+		st, err := remoteStat(r.Context(), source, rel)
+		if err != nil {
+			httpLogError(w, r, err)
+			return
+		}
+		if st.IsDir {
+			http.NotFound(w, r)
+			return
+		}
+		fileName = filepath.Base(rel)
+		filePath = qualifyPath(source, rel)
+		qualified = filePath
 	}
 
-	fi, err := statLogHandle(fp)
-	if err != nil || fi.IsDir() {
-		httpLogError(w, r, err)
-		return
-	}
-
-	streamURL := p("/tail-stream/" + name)
+	streamURL := p("/tail-stream/" + qualified)
 	streamURLJSON, _ := json.Marshal(streamURL)
 
 	data := TailPageData{
-		FileName:     filepath.Base(name),
-		FilePath:     logsDir + "/" + name,
+		FileName:     fileName,
+		FilePath:     filePath,
 		StreamURL:    template.JS(streamURLJSON),
-		BrowseURL:    browseURLFromFilePath(name),
+		BrowseURL:    browseURLFromFilePath(qualified),
 		AuthEnabled:  auth.enabled,
 		LogoutAction: p("/logout"),
 		LogoURL:      logoURL,
@@ -126,12 +146,22 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
-
-	fp, ok := resolveUI(w, r, name)
-	if !ok {
+	source, rel := splitSourcePath(name)
+	rel = strings.TrimLeft(rel, "/")
+	if source != localSource {
+		remoteTailProxy(w, r, source, rel)
 		return
 	}
 
+	fp, ok := resolveUI(w, r, rel)
+	if !ok {
+		return
+	}
+	serveLocalTailStream(w, r, fp)
+}
+
+// serveLocalTailStream streams a local log file via Server-Sent Events.
+func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)

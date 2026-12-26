@@ -19,9 +19,9 @@
 - 🖼️ Custom logo/favicon across every page via `LOGO_URL` or a mounted `LOGO_PATH` file
 - 🐳 Final Docker image built on `scratch` — ~9.21 MB, zero OS overhead
 - 🛡️ Path traversal blocked, logs mounted read-only, `HttpOnly` session cookies
-- 💚 `/health` endpoint always public for container orchestrators
 - 🤖 Built-in **MCP server** (`/mcp`) so AI assistants can list, tail, and search logs
 - 🔌 Read-only **JSON API** (`/api/files`, `/api/read`, `/api/search`) with bearer-token auth
+- 🌍 **Multi-host sources**: deploy the read-only LogVault agent on each worker and browse all hosts from one central UI/API/MCP
 
 ---
 
@@ -68,6 +68,45 @@ docker compose up -d
 ```
 
 Open [http://localhost:8080](http://localhost:8080)
+
+---
+
+## Multi-Host Sources (Agent)
+
+The same binary includes a small read-only agent for other machines. The central LogVault keeps auth, UI, API, and MCP; each worker only serves its configured log root.
+
+On each worker, run `logvault agent` (same image, override the command) with:
+
+```yaml
+services:
+  logvault-agent:
+    image: ghcr.io/tspry/logvault:latest
+    command: ["agent"]
+    user: "65532:65532"
+    environment:
+      LOGS_DIR: /app/logs
+      AGENT_LISTEN: ":9090"
+      AGENT_TOKEN: "replace-with-a-long-random-token"
+    volumes:
+      - /var/log:/app/logs:ro
+    ports:
+      - "10.0.0.11:9090:9090"   # private interface only
+```
+
+On the central instance, mount a sources file and set `SOURCES_FILE=/app/sources.json`:
+
+```json
+{
+  "web-01": {"url": "https://web-01:9090", "token": "the-same-agent-token"},
+  "web-02": {"url": "http://10.0.0.12:9090", "token": "another-agent-token"}
+}
+```
+
+Remote sources then appear at the root of the browser (for example `web-01:`), and paths can be source-qualified everywhere: `/browse/web-01:/nginx`, `/api/read?path=web-01:/nginx/access.log`, `/view/web-01:/nginx/access.log`. Local paths work unchanged (or explicitly with `local:/...`).
+
+- The agent exposes read-only `/v1/files`, `/v1/read`, `/v1/search`, `/v1/stat`, `/v1/download`, and `/v1/tail` endpoints protected by `AGENT_TOKEN` (constant-time bearer check).
+- Run agents only over a private network/VPN; for untrusted networks terminate TLS/mTLS in front of the agent. Do not send `AGENT_TOKEN` over plain HTTP across networks you don't trust.
+- If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI); it reconnects on the next request. No log data is stored centrally.
 
 ---
 
@@ -234,7 +273,6 @@ environment:
 | Auth disabled | All pages accessible without login |
 | Auth enabled | Login page shown on first visit |
 | Session TTL | 8 hours by default, configurable via `SESSION_TTL_HOURS` (in-memory, resets on container restart) |
-| `/health` | Always public — never requires auth |
 
 ---
 
@@ -255,7 +293,6 @@ All endpoints are prefixed with `BASE_PATH` when set (e.g. `/logvault/browse/`).
 | `GET /api/read` | JSON read / tail of a file (API auth) |
 | `GET /api/search` | JSON keyword / regex search (API auth) |
 | `POST /mcp` | MCP server endpoint for AI assistants (API auth) |
-| `GET /health` | JSON health check — always public |
 | `GET /logo` | Serves the `LOGO_PATH` file — always public |
 | `GET /login` | Login page (only when auth is enabled) |
 | `POST /logout` | Clears session cookie |
@@ -264,11 +301,12 @@ All endpoints are prefixed with `BASE_PATH` when set (e.g. `/logvault/browse/`).
 
 ## Configuration
 
-All configuration is via environment variables — no config files needed.
+Configuration is via environment variables plus optional `SOURCES_FILE` JSON.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `BASE_PATH` | _(unset)_ | URL prefix for reverse proxy (e.g. `/logvault`). No trailing slash. |
+| `SOURCES_FILE` | _(unset)_ | JSON file defining remote LogVault agents, e.g. `{"web-01":{"url":"https://web-01:9090","token":"..."}}`. When unset, only the local source exists. |
 | `AUTH_USER` | _(unset)_ | Username for login. Auth disabled if blank. |
 | `AUTH_PASSWORD` | _(unset)_ | Password for login. Auth disabled if blank. |
 | `PORT` | `8080` | Port the server listens on. |

@@ -45,15 +45,23 @@ func p(path string) string {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 func main() {
-	// Self-check mode: exec-form healthcheck for the shell-less scratch image.
-	// `docker exec` can't run `wget`/`sh` there, so the binary checks itself.
-	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
-		runHealthCheck()
+	if len(os.Args) > 1 && os.Args[1] == "agent" {
+		runAgent()
 		return
 	}
 
 	port := getEnv("PORT", "8080")
 	logsDir = getEnv("LOGS_DIR", logsDir)
+
+	if sf := os.Getenv("SOURCES_FILE"); sf != "" {
+		if err := loadSourcesConfig(sf); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid SOURCES_FILE: %v\n", err)
+			os.Exit(1)
+		}
+		if len(remoteSourceOrder) > 0 {
+			fmt.Printf("Remote sources: %s\n", strings.Join(remoteSourceOrder, ", "))
+		}
+	}
 
 	// Normalise BASE_PATH: always no trailing slash, must start with / if set.
 	bp := os.Getenv("BASE_PATH")
@@ -152,34 +160,11 @@ func main() {
 	mux.HandleFunc(p("/api/read"), requireAPIAuth(apiReadHandler))
 	mux.HandleFunc(p("/api/search"), requireAPIAuth(apiSearchHandler))
 	mux.HandleFunc(p("/mcp"), requireAPIAuth(mcpHandler))
-	mux.HandleFunc(p("/health"), healthHandler)
 	mux.HandleFunc(p("/logo"), logoHandler)
 
 	fmt.Printf("LogVault running on :%s — serving %s\n", port, logsDir)
 	if err := http.ListenAndServe(":"+port, mux); err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-// runHealthCheck GETs its own /health endpoint and exits 0/1 accordingly.
-// Invoked as `/logvault -healthcheck` from HEALTHCHECK, since the scratch
-// image has no shell or wget for the usual CMD-SHELL form.
-func runHealthCheck() {
-	port := getEnv("PORT", "8080")
-	bp := strings.TrimRight(os.Getenv("BASE_PATH"), "/")
-	if bp != "" && !strings.HasPrefix(bp, "/") {
-		bp = "/" + bp
-	}
-	url := fmt.Sprintf("http://127.0.0.1:%s%s/health", port, bp)
-
-	client := http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		os.Exit(1)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
 		os.Exit(1)
 	}
 }
