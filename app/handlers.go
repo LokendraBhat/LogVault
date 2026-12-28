@@ -179,14 +179,14 @@ func renderViewPage(w http.ResponseWriter, name, filePath string, raw []byte, tr
 	contentJSON, _ := json.Marshal(content)
 
 	data := ViewPageData{
-		FileName:    filepath.Base(name),
-		FilePath:    filePath,
-		ContentJSON: template.JS(contentJSON),
-		LineCount:   lineCount,
-		Truncated:   truncated,
-		DownloadURL: p("/download/" + filePath),
-		BrowseURL:   browseURLFromFilePath(filePath),
-		AuthEnabled: auth.enabled,
+		FileName:     filepath.Base(name),
+		FilePath:     filePath,
+		ContentJSON:  template.JS(contentJSON),
+		LineCount:    lineCount,
+		Truncated:    truncated,
+		DownloadURL:  p("/download/" + filePath),
+		BrowseURL:    browseURLFromFilePath(filePath),
+		AuthEnabled:  auth.enabled,
 		LogoutAction: p("/logout"),
 		LogoURL:      logoURL,
 	}

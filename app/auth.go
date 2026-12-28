@@ -36,8 +36,8 @@ var (
 	maxLoginAttempts = 5
 	loginLockout     = 24 * time.Hour
 
-	loginMu        sync.Mutex
-	loginAttempts  = map[string]*loginAttempt{}
+	loginMu       sync.Mutex
+	loginAttempts = map[string]*loginAttempt{}
 
 	// Keep memory bounded if someone tries many random usernames.
 	maxTrackedLoginNames = 1024
