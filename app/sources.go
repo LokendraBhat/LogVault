@@ -111,8 +111,9 @@ func loadSourcesConfig(path string) error {
 // or an unqualified local path) into source id and path relative to that source.
 func splitSourcePath(raw string) (source, rel string) {
 	s := strings.TrimLeft(raw, "/")
-	if strings.HasPrefix(s, localSource+":") {
-		return localSource, strings.TrimPrefix(s, localSource+":")
+	// Only "local:" and "local:/...": a folder can be called "local:x".
+	if rest, ok := strings.CutPrefix(s, localSource+":"); ok && (rest == "" || rest[0] == '/') {
+		return localSource, rest
 	}
 	for _, id := range remoteSourceOrder {
 		if strings.HasPrefix(s, id+":") {

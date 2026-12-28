@@ -157,7 +157,27 @@ func detectFormat(sample []byte) (tsParser, error) {
 	if best == nil {
 		return nil, errNoTimestamps
 	}
-	return best, nil
+	// Where entries start at the left edge, a date on an indented line is part of
+	// a message. Files with indented entries (such as formatted JSON) keep them.
+	flush := 0
+	for _, l := range lines {
+		if _, ok := best(l); ok && !indented(l) {
+			flush++
+		}
+	}
+	if flush*4 < bestN {
+		return best, nil
+	}
+	return func(line []byte) (time.Time, bool) {
+		if indented(line) {
+			return time.Time{}, false
+		}
+		return best(line)
+	}, nil
+}
+
+func indented(line []byte) bool {
+	return len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
 }
 
 // ── Time-range arguments (from / to) ─────────────────────────────────────────

@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -738,6 +740,19 @@ func TestTimeWindowWithDatesInMessages(t *testing.T) {
 	}
 }
 
+// An indented date belongs to the entry above it, and so do the lines after it.
+func TestIndentedDatesBelongToEntry(t *testing.T) {
+	reset(t)
+	writeLog(t, "w.log", "2026-01-02 06:00:00 ERROR token\n  expires 2030-01-01 00:00:00\n  at main.go:1\n2026-01-02 08:00:00 later\n")
+	writeLog(t, "json.log", "{\n  \"time\": \"2026-01-02 06:00:00\"\n}\n{\n  \"time\": \"2026-01-02 08:00:00\"\n}\n")
+	for name, want := range map[string]int{"w.log": 3, "json.log": 3} {
+		res, err := readLog(context.Background(), name, ReadOptions{From: "2026-01-02 05:00", To: "2026-01-02 07:00"})
+		if err != nil || len(res.Lines) != want || !strings.Contains(res.FileLast, "08:00:00") {
+			t.Errorf("%s: %+v %v, want %d lines", name, res, err, want)
+		}
+	}
+}
+
 func TestReplySizeLimit(t *testing.T) {
 	reset(t)
 	writeLog(t, "big.log", strings.Repeat(strings.Repeat("ERROR x ", 500)+"\n", 3000))
@@ -885,6 +900,36 @@ func TestTailPageScript(t *testing.T) {
 	}
 	if out, err := exec.Command(node, "testdata/tailpage.cjs", "templates.go").CombinedOutput(); err != nil {
 		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+func TestFolderNamedLikeLocalSource(t *testing.T) {
+	reset(t)
+	writeLog(t, "local:x/app.log", "ODD\n")
+	startAgent(t)
+	for _, u := range []string{"/browse/local:x", "/view/local:x/app.log", "/browse/web:/local:x", "/view/web:/local:x/app.log", "/api/read?path=web:/local:x/app.log", "/api/files?path=web:/local:x", "/api/read?path=local:/team-a/app.log"} {
+		wantCode(t, u, do(u, "", ""), 200)
+	}
+}
+
+func TestDownloadName(t *testing.T) {
+	reset(t)
+	for _, name := range []string{"app.log", `a"b; c.log`, "журнал.log"} {
+		writeLog(t, name, "x\n")
+		w := do((&url.URL{Path: "/download/" + name}).EscapedPath(), "", "")
+		_, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+		if err != nil || params["filename"] != name {
+			t.Errorf("%q became %q (%v)", name, params["filename"], err)
+		}
+	}
+}
+
+func TestOpenModeCreatesNoSession(t *testing.T) {
+	reset(t)
+	w := httptest.NewRecorder()
+	loginPostHandler(w, httptest.NewRequest("POST", "/login", nil))
+	if w.Code != 302 || len(w.Result().Cookies()) != 0 {
+		t.Errorf("code %d, cookies %v", w.Code, w.Result().Cookies())
 	}
 }
 
