@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"io"
 	"os"
 	"sync"
 	"time"
@@ -40,7 +39,6 @@ type tailWatcher struct {
 	mu   sync.Mutex
 	subs map[*tailSub]struct{}
 	stop chan struct{}
-	wake chan struct{}
 	// guarded by mu
 	stopped bool
 }
@@ -61,7 +59,6 @@ func (w *tailWatcher) run() {
 		select {
 		case <-w.stop:
 			return
-		case <-w.wake:
 		case <-ticker.C:
 		}
 		w.mu.Lock()
@@ -85,9 +82,29 @@ func (w *tailWatcher) broadcastLocked(ev tailEvent) {
 	}
 }
 
+// dropAllLocked ends every stream; the clients reconnect and resume.
+func (w *tailWatcher) dropAllLocked() {
+	for sub := range w.subs {
+		delete(w.subs, sub)
+		close(sub.ch)
+	}
+}
+
 func (w *tailWatcher) drainLocked() {
-	for {
-		n, err := w.f.ReadAt(w.buf, w.pos)
+	fi, err := w.f.Stat()
+	if err != nil {
+		return
+	}
+	size := fi.Size()
+	if size-w.pos > 2*tailMaxResumeGap {
+		// Too much to send, such as a file that was suddenly extended. Reading it
+		// would block all tails; on reconnect, clients are told lines were skipped.
+		w.dropAllLocked()
+		w.pos = size
+		return
+	}
+	for w.pos < size {
+		n, err := w.f.ReadAt(w.buf[:min(int64(len(w.buf)), size-w.pos)], w.pos)
 		if n > 0 {
 			chunk := append([]byte(nil), w.buf[:n]...)
 			w.broadcastLocked(tailEvent{off: w.pos, data: chunk})
@@ -112,10 +129,7 @@ func (w *tailWatcher) pollLocked() {
 			// The path is now a symlink. End the streams; clients reconnect from
 			// the start of the new file, and access is checked again.
 			w.broadcastLocked(tailEvent{rotated: true, reason: "rotated"})
-			for sub := range w.subs {
-				delete(w.subs, sub)
-				close(sub.ch)
-			}
+			w.dropAllLocked()
 			return
 		}
 		if err != nil {
@@ -125,6 +139,7 @@ func (w *tailWatcher) pollLocked() {
 			nf.Close()
 			return
 		}
+		w.drainLocked() // written since the last look, before the rename
 		w.f.Close()
 		w.f, w.fi, w.pos = nf, nfi, 0
 		w.broadcastLocked(tailEvent{rotated: true, reason: "rotated"})
@@ -138,9 +153,9 @@ func (w *tailWatcher) pollLocked() {
 	}
 }
 
-// subscribe attaches a new subscriber at byte offset start. It takes ownership
-// of f and closes it when the existing watcher (or an error path) does not use it.
-func (h *tailHub) subscribe(rel string, f *os.File, fi os.FileInfo, start int64) (*tailWatcher, *tailSub, []byte, error) {
+// subscribe attaches a new subscriber to the file fi at path rel. The subscriber
+// gets everything from the returned offset on.
+func (h *tailHub) subscribe(rel string, fi os.FileInfo) (*tailWatcher, *tailSub, int64, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -148,65 +163,45 @@ func (h *tailHub) subscribe(rel string, f *os.File, fi os.FileInfo, start int64)
 	if w == nil {
 		root, err := openLogsRoot()
 		if err != nil {
-			f.Close()
-			return nil, nil, nil, err
+			return nil, nil, 0, err
+		}
+		f, cur, err := openChecked(root, rel)
+		if err != nil {
+			root.Close()
+			return nil, nil, 0, err
 		}
 		w = &tailWatcher{
 			rel:  rel,
 			root: root,
 			f:    f,
 			buf:  make([]byte, 64<<10),
-			fi:   fi,
-			pos:  start,
+			fi:   cur,
+			pos:  cur.Size(),
 			subs: map[*tailSub]struct{}{},
 			stop: make(chan struct{}),
-			wake: make(chan struct{}, 1),
 		}
-		sub := &tailSub{ch: make(chan tailEvent, tailSubEvents)}
-		w.subs[sub] = struct{}{}
+		if !os.SameFile(cur, fi) {
+			f.Close()
+			root.Close()
+			return nil, nil, 0, errTailChanged
+		}
 		h.watchers[rel] = w
 		go w.run()
-		select {
-		case w.wake <- struct{}{}:
-		default:
-		}
-		return w, sub, nil, nil
 	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.stopped {
-		f.Close()
-		return nil, nil, nil, errTailChanged
-	}
-	if !os.SameFile(w.fi, fi) {
+	if !w.stopped && !os.SameFile(w.fi, fi) {
 		// The path rotated after the handler opened its file. Let the watcher
 		// process the rotation, then retry if it still doesn't match.
 		w.pollLocked()
 	}
-	if !os.SameFile(w.fi, fi) {
-		f.Close()
-		return nil, nil, nil, errTailChanged
-	}
-	f.Close()
-
-	var catchup []byte
-	if start < w.pos {
-		buf := make([]byte, w.pos-start)
-		n, err := w.f.ReadAt(buf, start)
-		if err != nil && err != io.EOF {
-			return nil, nil, nil, err
-		}
-		catchup = buf[:n]
+	if w.stopped || !os.SameFile(w.fi, fi) {
+		return nil, nil, 0, errTailChanged
 	}
 	sub := &tailSub{ch: make(chan tailEvent, tailSubEvents)}
 	w.subs[sub] = struct{}{}
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-	return w, sub, catchup, nil
+	return w, sub, w.pos, nil
 }
 
 func (h *tailHub) unsubscribe(w *tailWatcher, sub *tailSub) {

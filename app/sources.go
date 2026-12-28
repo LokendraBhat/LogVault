@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -384,6 +385,7 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 			continue
 		}
 		searched = true
+		merged.Note = cmp.Or(merged.Note, res.Note)
 		merged.Range = cmp.Or(merged.Range, res.Range)
 		merged.FilesScanned += res.FilesScanned
 		merged.FilesSkipped += res.FilesSkipped
@@ -472,6 +474,7 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 		return errRemoteUnavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+src.token)
+	req.Header.Set(userKeyHeader, fmt.Sprintf("%x", sha256.Sum256([]byte(userKey(ctx)))))
 	resp, err := src.client.Do(req)
 	if err != nil {
 		if tookTooLong(err) {

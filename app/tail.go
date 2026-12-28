@@ -217,7 +217,8 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 	haveSince := sinceStr != "" && sinceErr == nil && since >= 0
 
 	var (
-		catchup  []byte
+		log      *os.File
+		end      int64 // the watcher sends what follows; before it, we read
 		watch    *tailWatcher
 		sub      *tailSub
 		replaced bool
@@ -258,10 +259,12 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 			}
 		}
 		var errSub error
-		watch, sub, catchup, errSub = tailStreams.subscribe(rel, f, fi, pos)
+		watch, sub, end, errSub = tailStreams.subscribe(rel, fi)
 		if errSub == nil {
+			log = f
 			break
 		}
+		f.Close()
 		if errSub == errTailChanged && attempt < 3 {
 			continue
 		}
@@ -269,6 +272,7 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 		return
 	}
 	defer tailStreams.unsubscribe(watch, sub)
+	defer log.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -320,8 +324,8 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 		} else if off > pos {
 			return false
 		}
-		if room := tailHeadBytes - len(head); room > 0 && pos == int64(len(head)) {
-			head = append(head, data[:min(room, len(data))]...)
+		if h := int64(len(head)); h < tailHeadBytes && pos <= h && h < pos+int64(len(data)) {
+			head = append(head, data[h-pos:min(int64(len(data)), tailHeadBytes-pos)]...)
 		}
 		pos += int64(len(data))
 		pending = append(pending, data...)
@@ -378,12 +382,15 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 		io.WriteString(w, "event: skipped\ndata: too much was written while disconnected\n\n")
 		flusher.Flush()
 	}
-	if len(catchup) > 0 {
-		if !applyData(pos, catchup) {
-			return
+	for buf := make([]byte, 64<<10); pos < end; {
+		n, _ := log.ReadAt(buf[:min(int64(len(buf)), end-pos)], pos)
+		if n == 0 {
+			return // truncated meanwhile; the client reconnects
 		}
+		applyData(pos, buf[:n])
 		flushEvent()
 	}
+	log.Close()
 
 	heartbeat := time.NewTicker(tailHeartbeat)
 	defer heartbeat.Stop()

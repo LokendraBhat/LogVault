@@ -160,8 +160,8 @@ func TestRBACLogin(t *testing.T) {
 		wantCode(t, pass, w, want)
 	}
 	// Giving up while waiting for a slot is not a failed attempt.
-	for range cap(passwordSlots) {
-		passwordSlots <- struct{}{}
+	for range cap(passwordSlots.slots) {
+		passwordSlots.slots <- struct{}{}
 	}
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -170,10 +170,10 @@ func TestRBACLogin(t *testing.T) {
 	if len(loginAttempts) != 0 {
 		t.Error("an abandoned login was counted")
 	}
-	for range cap(passwordSlots) {
-		<-passwordSlots
+	for range cap(passwordSlots.slots) {
+		<-passwordSlots.slots
 	}
-	if len(passwordSlots) != 0 {
+	if len(passwordSlots.slots) != 0 {
 		t.Error("password slot not given back")
 	}
 }
@@ -595,8 +595,8 @@ func TestSearchStopsWhenCancelled(t *testing.T) {
 
 func TestSearchWaitsForSlot(t *testing.T) {
 	reset(t)
-	for range cap(searchSlots) {
-		searchSlots <- struct{}{}
+	for range cap(searchSlots.slots) {
+		searchSlots.slots <- struct{}{}
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -608,8 +608,8 @@ func TestSearchWaitsForSlot(t *testing.T) {
 		t.Error("search ran although all slots were taken")
 	case <-time.After(200 * time.Millisecond):
 	}
-	for range cap(searchSlots) {
-		<-searchSlots
+	for range cap(searchSlots.slots) {
+		<-searchSlots.slots
 	}
 	select {
 	case err := <-done:
@@ -619,7 +619,7 @@ func TestSearchWaitsForSlot(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("search did not start when a slot became free")
 	}
-	if len(searchSlots) != 0 {
+	if len(searchSlots.slots) != 0 {
 		t.Error("search kept its slot")
 	}
 }
@@ -630,14 +630,14 @@ func TestSmallSearchPassesBigOnes(t *testing.T) {
 	reset(t)
 	writeLog(t, "team-b/big.log", strings.Repeat(strings.Repeat("abcdefghi ", 20)+"\n", 500000))
 	ctx, cancel := context.WithCancel(context.Background())
-	bigDone := make(chan struct{}, cap(searchSlots))
-	for range cap(searchSlots) {
+	bigDone := make(chan struct{}, cap(searchSlots.slots))
+	for range cap(searchSlots.slots) {
 		go func() {
 			searchLogs(ctx, "team-b", SearchOptions{Query: "zzz"})
 			bigDone <- struct{}{}
 		}()
 	}
-	for len(searchSlots) < cap(searchSlots) {
+	for len(searchSlots.slots) < cap(searchSlots.slots) {
 		time.Sleep(time.Millisecond)
 	}
 	if res, err := searchLogs(context.Background(), "team-a", SearchOptions{Query: "LINE"}); err != nil || len(res.Matches) != 1 {
@@ -647,11 +647,11 @@ func TestSmallSearchPassesBigOnes(t *testing.T) {
 		t.Error("the small search had to wait for a big one to finish")
 	}
 	cancel()
-	for range cap(searchSlots) {
+	for range cap(searchSlots.slots) {
 		<-bigDone
 	}
-	if len(searchSlots) != 0 {
-		t.Errorf("%d slots still taken", len(searchSlots))
+	if len(searchSlots.slots) != 0 {
+		t.Errorf("%d slots still taken", len(searchSlots.slots))
 	}
 }
 
@@ -889,21 +889,22 @@ func TestMCPTextIsNotEscaped(t *testing.T) {
 func TestRotatedTailClosesFile(t *testing.T) {
 	reset(t)
 	fp := filepath.Join(logsDir, "team-a/app.log")
-	f, fi, err := openLogHandle(fp)
+	fi, err := os.Stat(fp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, sub, _, err := tailStreams.subscribe("team-a/app.log", f, fi, 0)
+	w, sub, _, err := tailStreams.subscribe("team-a/app.log", fi)
 	if err != nil {
 		t.Fatal(err)
 	}
+	first := w.f
 	os.Remove(fp)
 	writeLog(t, "team-a/app.log", "NEW\n")
 	w.mu.Lock()
 	w.pollLocked()
 	current := w.f
 	w.mu.Unlock()
-	if current == f {
+	if current == first {
 		t.Fatal("rotation not noticed")
 	}
 	tailStreams.unsubscribe(w, sub)
