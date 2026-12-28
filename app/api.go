@@ -79,6 +79,8 @@ func logErrStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errRemoteTimeout):
+		return http.StatusGatewayTimeout
 	case errors.Is(err, errRemoteUnavailable):
 		return http.StatusBadGateway
 	default:

@@ -2,12 +2,16 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -122,6 +126,38 @@ func TestAPIAuthModes(t *testing.T) {
 			}
 			wantCode(t, c.name, do(u, session, c.bearer), c.want)
 		})
+	}
+}
+
+func TestLegacyAuthNeedsBoth(t *testing.T) {
+	for _, c := range [][2]string{{"admin", ""}, {"", "pw"}} {
+		if _, err := legacyAuth(c[0], c[1]); err == nil {
+			t.Errorf("user %q with password %q accepted", c[0], c[1])
+		}
+	}
+	if a, err := legacyAuth("", ""); err != nil || a.enabled {
+		t.Errorf("neither set: %+v %v", a, err)
+	}
+	if a, err := legacyAuth("admin", "pw"); err != nil || !a.enabled {
+		t.Errorf("both set: %+v %v", a, err)
+	}
+}
+
+func TestRBACLogin(t *testing.T) {
+	reset(t)
+	loginAs(t, "local:/team-a")
+	h, _ := makePasswordHash("right")
+	rbac.users["alice"].passwordHash, _ = parsePasswordHash(h)
+	rbac.dummyHash = rbac.users["alice"].passwordHash
+	for pass, want := range map[string]int{"right": 302, "wrong": 401} {
+		r := httptest.NewRequest("POST", "/login", strings.NewReader("username=alice&password="+pass))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		loginPostHandler(w, r)
+		wantCode(t, pass, w, want)
+	}
+	if len(passwordSlots) != 0 {
+		t.Error("password slot not given back")
 	}
 }
 
@@ -681,6 +717,128 @@ func TestTimeWindow(t *testing.T) {
 	}
 }
 
+// Dates inside messages must not end or misdirect a time window.
+func TestTimeWindowWithDatesInMessages(t *testing.T) {
+	reset(t)
+	var b strings.Builder
+	at := time.Date(2026, 1, 2, 0, 0, 0, 0, time.Local)
+	for i := range 20000 {
+		fmt.Fprintf(&b, "%s entry %d\n  created 2020-01-01 00:00:00\n  expires 2030-01-01 00:00:00\n", at.Format("2006-01-02 15:04:05"), i)
+		at = at.Add(time.Second)
+	}
+	writeLog(t, "mixed.log", b.String())
+	for _, start := range []int{0, 7000, 19000} {
+		from := time.Date(2026, 1, 2, 0, 0, start, 0, time.Local)
+		res, err := searchLogs(context.Background(), "mixed.log", SearchOptions{
+			Query: " entry ", Limit: 500, From: from.Format("2006-01-02 15:04:05"), To: from.Add(100 * time.Second).Format("2006-01-02 15:04:05"),
+		})
+		if err != nil || len(res.Matches) != 100 || !strings.HasSuffix(res.Matches[0].Text, fmt.Sprint(" entry ", start)) {
+			t.Errorf("window at entry %d: %d matches, %v", start, len(res.Matches), err)
+		}
+	}
+}
+
+func TestReplySizeLimit(t *testing.T) {
+	reset(t)
+	writeLog(t, "big.log", strings.Repeat(strings.Repeat("ERROR x ", 500)+"\n", 3000))
+	size := func(v any) int { b, _ := json.Marshal(v); return len(b) }
+	const most = maxResultBytes * 5 / 4 // plus field names and one last line
+	bg := context.Background()
+	s, err := searchLogs(bg, "", SearchOptions{Query: "ERROR", Limit: 500, Context: 10})
+	if err != nil || !s.Truncated || len(s.Matches) == 0 || size(s) > most {
+		t.Errorf("search: %d matches, truncated %v, %d bytes, %v", len(s.Matches), s.Truncated, size(s), err)
+	}
+	tail, err := readLog(bg, "big.log", ReadOptions{Tail: 2000})
+	if err != nil || tail.Note == "" || size(tail) > most || tail.Lines[len(tail.Lines)-1].N != 3000 {
+		t.Errorf("tail: %d lines, note %q, %d bytes, %v", len(tail.Lines), tail.Note, size(tail), err)
+	}
+	// Paging with the cursor still reaches every line exactly once.
+	next, cursor := 1, int64(0)
+	for {
+		page, err := readLog(bg, "big.log", ReadOptions{Limit: 2000, Cursor: cursor})
+		if err != nil || size(page) > most {
+			t.Fatalf("page: %d bytes, %v", size(page), err)
+		}
+		for _, l := range page.Lines {
+			if l.N != next {
+				t.Fatalf("got line %d, want %d", l.N, next)
+			}
+			next++
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if next != 3001 {
+		t.Errorf("paging ended at line %d", next-1)
+	}
+}
+
+func TestSearchReportsUnreadableFiles(t *testing.T) {
+	reset(t)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	for i := range 20000 {
+		fmt.Fprintln(zw, "line", i*7919)
+	}
+	zw.Close()
+	writeLog(t, "team-a/cut.log.gz", gz.String()[:gz.Len()/2])
+	want := 1
+	if os.Geteuid() != 0 { // root can read everything
+		os.Chmod(filepath.Join(logsDir, "team-b/secret.log"), 0)
+		os.Chmod(filepath.Join(logsDir, "team-a2"), 0)
+		defer os.Chmod(filepath.Join(logsDir, "team-a2"), 0755)
+		want = 3
+	}
+	res, err := searchLogs(context.Background(), "", SearchOptions{Query: "A-LINE"})
+	if err != nil || len(res.Matches) != 1 || res.FilesUnreadable != want {
+		t.Errorf("%+v %v, want %d unreadable", res, err, want)
+	}
+}
+
+func TestRemoteTimeout(t *testing.T) {
+	reset(t)
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer srv.Close()
+	defer close(stop)
+	remoteSourceOrder = []string{"web"}
+	remoteSources["web"] = &remoteSource{id: "web", apiBase: srv.URL, token: "x", client: &http.Client{Timeout: 50 * time.Millisecond}}
+	wantCode(t, "slow agent", do("/api/search?q=x&path=web:/", "", ""), 504)
+	wantCode(t, "slow agent, merged", do("/api/search?q=x&path=web:/", loginAs(t, "web:/a", "web:/b"), ""), 504)
+}
+
+func TestRotatedTailClosesFile(t *testing.T) {
+	reset(t)
+	fp := filepath.Join(logsDir, "team-a/app.log")
+	f, fi, err := openLogHandle(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, sub, _, err := tailStreams.subscribe("team-a/app.log", f, fi, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(fp)
+	writeLog(t, "team-a/app.log", "NEW\n")
+	w.mu.Lock()
+	w.pollLocked()
+	current := w.f
+	w.mu.Unlock()
+	if current == f {
+		t.Fatal("rotation not noticed")
+	}
+	tailStreams.unsubscribe(w, sub)
+	for range 100 {
+		if _, err := current.Stat(); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Error("file still open after the last viewer left")
+}
+
 func TestParseTimeArg(t *testing.T) {
 	now := time.Date(2026, 3, 1, 10, 30, 0, 0, time.Local)
 	for in, want := range map[string]time.Time{
@@ -718,6 +876,16 @@ func checkLinks(t *testing.T, page string) int {
 		wantCode(t, page+" links to "+m[1], do(html.UnescapeString(m[1]), "", ""), 200)
 	}
 	return len(links)
+}
+
+func TestTailPageScript(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("needs node")
+	}
+	if out, err := exec.Command(node, "testdata/tailpage.cjs", "templates.go").CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
 }
 
 func TestPageLinks(t *testing.T) {

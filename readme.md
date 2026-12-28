@@ -192,7 +192,7 @@ Then just ask: *"Check the api logs for errors in the last hour"* or *"Why is ng
 | `read_log` | Tail the last N lines, read a **time window** (`from` / `to`), or page by line with `offset` / `limit` (max 2000 lines per call, continue with `cursor`) |
 | `search_logs` | grep a file or whole folder — keyword or regex, case-insensitive by default, optional context lines, filename glob, and time window |
 
-Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. Only a few searches run at the same time (one per CPU, at least two); the rest take turns.
+Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. One reply holds at most 512 KB of log text. If a search result has `files_unreadable`, some files could not be read (no permission or damaged), so the result is incomplete. Only a few searches run at the same time (one per CPU, at least two); the rest take turns.
 
 ### Time ranges
 
@@ -366,8 +366,8 @@ Configuration is via environment variables plus optional `SOURCES_FILE` JSON.
 | `BASE_PATH` | _(unset)_ | URL prefix for reverse proxy (e.g. `/logvault`). No trailing slash. |
 | `SOURCES_FILE` | _(unset)_ | JSON file defining remote LogVault agents, e.g. `{"web-01":{"url":"https://web-01:9090","token":"..."}}`. When unset, only the local source exists. |
 | `RBAC_FILE` | _(unset)_ | JSON file enabling per-user/group folder permissions and per-user tokens. When set, overrides `AUTH_USER`/`AUTH_PASSWORD`/`API_TOKEN`. |
-| `AUTH_USER` | _(unset)_ | Username for legacy single-user login. Auth disabled if blank. Ignored when `RBAC_FILE` is set. |
-| `AUTH_PASSWORD` | _(unset)_ | Password for legacy single-user login. Auth disabled if blank. Ignored when `RBAC_FILE` is set. |
+| `AUTH_USER` | _(unset)_ | Username for legacy single-user login. Auth disabled if both are blank; startup fails if only one is set. Ignored when `RBAC_FILE` is set. |
+| `AUTH_PASSWORD` | _(unset)_ | Password for legacy single-user login. See `AUTH_USER`. Ignored when `RBAC_FILE` is set. |
 | `PORT` | `8080` | Port the server listens on. |
 | `LOGO_URL` | _(unset)_ | Image URL or `data:` URI to use as the logo instead of the default icon. Shown on the login page, navbar, tail, and viewer pages. Ignored if `LOGO_PATH` is also set. |
 | `LOGO_PATH` | _(unset)_ | Path to a logo file mounted into the container (e.g. `/app/logo.png`). Served publicly at `/logo`; takes priority over `LOGO_URL`. |

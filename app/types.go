@@ -43,10 +43,10 @@ type PageData struct {
 	Entries      []EntryView
 	Count        int
 	SubPath      string
+	DisplayPath  string // full path shown to the user
 	ParentURL    string
 	BrowseRoot   string
 	Crumbs       []Crumb
-	Port         string
 	AuthEnabled  bool
 	LogoutAction string
 	LogoURL      string

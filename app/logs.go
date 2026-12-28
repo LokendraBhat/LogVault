@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +37,9 @@ const (
 	maxListEntries    = 5000      // entries returned by a recursive list
 	maxTimeSpanFiles  = 500       // files given first/last times in a listing
 	lineCountLimit    = 256 << 20 // after a seek, line numbers are counted up to here
+	maxLateLines      = 1000      // entries after the time range in a row that end a scan
+	maxProbeTimes     = 5         // timestamps compared per binary-search probe
+	maxResultBytes    = 512 << 10 // log text returned per read or search
 	timeDetectBytes   = 64 << 10  // sample used to detect a file's timestamp format
 	timeProbeBytes    = 256 << 10 // window read per binary-search probe
 	errPathOutsideMsg = "path is outside the logs directory"
@@ -348,10 +352,13 @@ func (lf *logFile) countLines(upto int64) int {
 }
 
 // firstTimeAfter finds the first timestamped line starting after byte pos
-// (or at 0) within one probe window. Returns its timestamp and offset.
+// (or at 0) within one probe window. Returns its offset and the latest of the
+// next few timestamps, so one old date inside a message can't mislead the search.
 func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.Time, int64, bool) {
 	k, _ := lf.f.ReadAt(buf, pos)
 	data := buf[:k]
+	var latest time.Time
+	first, found := int64(0), 0
 	i := 0
 	if pos > 0 {
 		j := bytes.IndexByte(data, '\n')
@@ -360,17 +367,23 @@ func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.T
 		}
 		i = j + 1
 	}
-	for i < len(data) {
+	for i < len(data) && found < maxProbeTimes {
 		end := bytes.IndexByte(data[i:], '\n')
 		if end < 0 {
 			break
 		}
 		if ts, ok := parse(data[i : i+end]); ok {
-			return ts, pos + int64(i), true
+			if found == 0 {
+				first = pos + int64(i)
+			}
+			found++
+			if ts.After(latest) {
+				latest = ts
+			}
 		}
 		i += end + 1
 	}
-	return time.Time{}, 0, false
+	return latest, first, found > 0
 }
 
 // seekTime binary-searches a plain (time-ordered) file for a line start at or
@@ -428,7 +441,8 @@ type lineScanner struct {
 	parse   tsParser
 	tr      timeRange
 	inRange bool
-	pastTo  bool // stopped because an entry at/after tr.to was reached
+	late    int  // entries at/after tr.to in a row
+	pastTo  bool // stopped because maxLateLines was reached
 	err     error
 
 	text    []byte // current line; valid until the next call
@@ -479,9 +493,16 @@ func (s *lineScanner) next() bool {
 		if s.parse != nil {
 			if ts, ok := s.parse(s.text); ok {
 				if !s.tr.to.IsZero() && !ts.Before(s.tr.to) {
-					s.pastTo = true
-					return false
+					// One late date can also be part of a message, or two threads
+					// logging out of order. Only a long run of them is the end.
+					s.inRange = false
+					if s.late++; s.late >= maxLateLines {
+						s.pastTo = true
+						return false
+					}
+					continue
 				}
+				s.late = 0
 				s.inRange = s.tr.from.IsZero() || !ts.Before(s.tr.from)
 			}
 		}
@@ -767,14 +788,21 @@ func readLocalLog(ctx context.Context, rel string, o ReadOptions, access *Access
 	if o.Tail > 0 {
 		tail := clampLimit(o.Tail, defaultReadLines, maxReadLines)
 		ring := make([]LogLine, 0, tail)
+		size, cut := 0, false
 		for sc.next() {
 			if sc.lineOff < skipBefore {
 				continue
 			}
-			if len(ring) == tail {
+			ring = append(ring, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+			size += len(ring[len(ring)-1].Text)
+			for len(ring) > tail || size > maxResultBytes {
+				cut = len(ring) <= tail
+				size -= len(ring[0].Text)
 				ring = ring[1:]
 			}
-			ring = append(ring, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+		}
+		if cut {
+			res.Note = strings.TrimSpace(res.Note + " long lines: only the last " + strconv.Itoa(len(ring)) + " fit in one reply")
 		}
 		res.Lines = ring
 	} else {
@@ -783,16 +811,18 @@ func readLocalLog(ctx context.Context, rel string, o ReadOptions, access *Access
 		if parse == nil && o.Cursor == 0 && o.Offset > 1 {
 			offset = o.Offset
 		}
+		size := 0
 		for sc.next() {
 			if sc.lineOff < skipBefore || (sc.lineN > 0 && sc.lineN < offset) {
 				continue
 			}
-			if len(res.Lines) == limit {
+			if len(res.Lines) == limit || size >= maxResultBytes {
 				res.HasMore = true
 				res.NextCursor = sc.lineOff
 				break
 			}
 			res.Lines = append(res.Lines, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+			size += len(res.Lines[len(res.Lines)-1].Text)
 		}
 	}
 
@@ -831,14 +861,27 @@ type SearchMatch struct {
 	After  []LogLine `json:"after,omitempty"`
 }
 
+// size is the amount of log text in the match.
+func (m SearchMatch) size() int {
+	n := len(m.Text)
+	for _, l := range m.Before {
+		n += len(l.Text)
+	}
+	for _, l := range m.After {
+		n += len(l.Text)
+	}
+	return n
+}
+
 type SearchResult struct {
-	Query        string        `json:"query"`
-	Path         string        `json:"path"`
-	Range        *RangeView    `json:"range,omitempty"`
-	FilesScanned int           `json:"files_scanned"`
-	FilesSkipped int           `json:"files_skipped,omitempty"` // time filter: no timestamps or too old
-	Matches      []SearchMatch `json:"matches"`
-	Truncated    bool          `json:"truncated"` // stopped early at the match/file limit
+	Query           string        `json:"query"`
+	Path            string        `json:"path"`
+	Range           *RangeView    `json:"range,omitempty"`
+	FilesScanned    int           `json:"files_scanned"`
+	FilesSkipped    int           `json:"files_skipped,omitempty"`    // time filter: no timestamps or too old
+	FilesUnreadable int           `json:"files_unreadable,omitempty"` // no permission or damaged: results are incomplete
+	Matches         []SearchMatch `json:"matches"`
+	Truncated       bool          `json:"truncated"` // stopped early at the match/file limit
 }
 
 type SearchOptions struct {
@@ -955,6 +998,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		res.Range = tr.view()
 	}
 
+	size := 0 // log text collected so far
 	scanFile := func(path string, single bool) error {
 		lf, err := openLog(ctx, path)
 		if err != nil {
@@ -978,10 +1022,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		}
 		sc, err := openScanner(lf, parse, tr, 0)
 		if err != nil {
-			if single {
-				return err
-			}
-			return nil
+			return err
 		}
 		res.FilesScanned++
 		relp := relLogPath(path)
@@ -998,6 +1039,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			for _, i := range pending {
 				m := &res.Matches[i]
 				m.After = append(m.After, ll)
+				size += len(ll.Text)
 				if len(m.After) < ctxN {
 					kept = append(kept, i)
 				}
@@ -1005,7 +1047,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			pending = kept
 
 			if match(sc.text) {
-				if len(res.Matches) >= limit {
+				if len(res.Matches) >= limit || size >= maxResultBytes {
 					res.Truncated = true
 					return nil
 				}
@@ -1017,6 +1059,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 					m.Before = append([]LogLine(nil), before...)
 				}
 				res.Matches = append(res.Matches, m)
+				size += m.size()
 				if ctxN > 0 {
 					pending = append(pending, len(res.Matches)-1)
 				}
@@ -1027,6 +1070,9 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 					before = before[1:]
 				}
 			}
+		}
+		if sc.err != nil {
+			res.FilesUnreadable++ // damaged, for example a cut-off .gz
 		}
 		return nil
 	}
@@ -1044,6 +1090,9 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			return ctx.Err()
 		}
 		if err != nil || d == nil {
+			if errors.Is(err, fs.ErrPermission) && access.Allows(localSource, p) {
+				res.FilesUnreadable++ // a whole folder
+			}
 			return nil
 		}
 		canon, cerr := canonicalLocalRel(logRoot, p)
@@ -1076,7 +1125,10 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			return fs.SkipAll
 		}
 		abs := filepath.Join(logsDir, filepath.FromSlash(canon))
-		scanFile(abs, false)
+		// A symlink to a folder and a file deleted meanwhile are no problem.
+		if err := scanFile(abs, false); err != nil && !errors.Is(err, errIsDir) && !errors.Is(err, errNotFound) {
+			res.FilesUnreadable++
+		}
 		return nil
 	})
 	return res, ctx.Err()

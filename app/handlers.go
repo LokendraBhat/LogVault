@@ -63,15 +63,19 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := entryViews(subPath, res.Entries)
+	displayPath := subPath
+	if source == localSource {
+		displayPath = path.Join(logsDir, subPath)
+	}
 
 	data := PageData{
 		Entries:      entries,
 		Count:        len(entries),
 		SubPath:      subPath,
+		DisplayPath:  displayPath,
 		ParentURL:    parentURL(subPath),
 		BrowseRoot:   p("/browse/"),
 		Crumbs:       buildCrumbs(subPath),
-		Port:         getEnv("PORT", "8080"),
 		AuthEnabled:  auth.enabled,
 		LogoutAction: p("/logout"),
 		LogoURL:      logoURL,
