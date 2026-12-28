@@ -453,8 +453,11 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       // rebuild it if the browser gave up, resuming from the last offset.
       es.onerror = () => {
         setStatus(false);
-        setTimeout(() => {
+        setTimeout(async () => {
           if (es.readyState === EventSource.CLOSED) {
+            // A redirect means the session is over: reload to get the login page.
+            const page = await fetch(location.href, {method: 'HEAD', redirect: 'manual'}).catch(() => null);
+            if (page && page.type === 'opaqueredirect') { location.reload(); return; }
             startStream(lastId !== null ? '?since=' + encodeURIComponent(lastId) : '?n=' + BACKLOG);
           }
         }, 2000);
@@ -580,13 +583,13 @@ var viewerTmpl = template.Must(template.New("viewer").Parse(`<!DOCTYPE html>
   </div>
 
   <div class="statusbar">
-    <span id="line-info">{{.LineCount}} lines</span>
+    <span id="line-info"></span>
     <span>{{.FilePath}}</span>
   </div>
 
   <script>
     const rawContent = {{.ContentJSON}};
-    const lines = rawContent.split('\n');
+    const lines = rawContent.replace(/\r\n/g, '\n').split('\n');
     if (lines.length && lines[lines.length-1] === '') lines.pop();
 
     const contentEl = document.getElementById('content');

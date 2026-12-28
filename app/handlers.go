@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -149,22 +150,18 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", fi.ModTime(), f) // supports resuming
 }
 
-// renderViewPage shows raw. linkPath is the path used in URLs, displayPath the
-// one shown to the user.
-func renderViewPage(w http.ResponseWriter, linkPath, displayPath string, raw []byte, truncated bool) {
-	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	lineCount := strings.Count(content, "\n") + 1
-	if strings.HasSuffix(content, "\n") {
-		lineCount--
-	}
+// viewContent marks where the page gets the log text. No name can fake it, because
+// the template escapes quotes.
+const viewContent = `"LOG CONTENT"`
 
-	contentJSON, _ := json.Marshal(content)
-
+// renderViewPage shows the text from log. It is streamed, because many big pages
+// at once would not fit in memory. linkPath is the path used in URLs, displayPath
+// the one shown to the user.
+func renderViewPage(w http.ResponseWriter, linkPath, displayPath string, log io.Reader, truncated bool) {
 	data := ViewPageData{
 		FileName:     filepath.Base(linkPath),
 		FilePath:     displayPath,
-		ContentJSON:  template.JS(contentJSON),
-		LineCount:    lineCount,
+		ContentJSON:  template.JS(viewContent),
 		Truncated:    truncated,
 		DownloadURL:  pageURL("/download/", linkPath),
 		BrowseURL:    browseURLFromFilePath(linkPath),
@@ -173,7 +170,44 @@ func renderViewPage(w http.ResponseWriter, linkPath, displayPath string, raw []b
 		LogoURL:      logoURL,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	viewerTmpl.Execute(w, data)
+	var page strings.Builder
+	viewerTmpl.Execute(&page, data)
+	before, after, _ := strings.Cut(page.String(), viewContent)
+	io.WriteString(w, before+`"`)
+	if err := writeJSONText(w, log); err != nil {
+		panic(http.ErrAbortHandler) // half a page must not look complete
+	}
+	io.WriteString(w, `"`+after)
+}
+
+// writeJSONText copies r to w as the inside of a JSON string.
+func writeJSONText(w io.Writer, r io.Reader) error {
+	buf := make([]byte, 32<<10)
+	kept := 0 // bytes of a character that was cut off at the end of the last read
+	for {
+		n, err := r.Read(buf[kept:])
+		n += kept
+		end := n
+		if err == nil {
+			for i := max(n-utf8.UTFMax+1, 0); i < n; i++ {
+				if utf8.RuneStart(buf[i]) && !utf8.FullRune(buf[i:n]) {
+					end = i
+					break
+				}
+			}
+		}
+		text, _ := json.Marshal(string(buf[:end]))
+		if _, werr := w.Write(text[1 : len(text)-1]); werr != nil {
+			return werr
+		}
+		kept = copy(buf, buf[end:n])
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func viewHandler(w http.ResponseWriter, r *http.Request) {
@@ -200,23 +234,16 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer resp.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
-		if err != nil {
-			httpLogError(w, r, errRemoteUnavailable)
-			return
-		}
-		truncated := false
+		truncated := resp.ContentLength > maxBytes
 		if cr := resp.Header.Get("Content-Range"); cr != "" {
 			if i := strings.LastIndex(cr, "/"); i >= 0 {
-				if total, err := strconv.ParseInt(cr[i+1:], 10, 64); err == nil && total > int64(len(raw)) {
+				if total, err := strconv.ParseInt(cr[i+1:], 10, 64); err == nil && total > maxBytes {
 					truncated = true
 				}
 			}
-		} else if resp.ContentLength > int64(len(raw)) {
-			truncated = true
 		}
 		q := qualifyPath(source, rel)
-		renderViewPage(w, q, q, raw, truncated)
+		renderViewPage(w, q, q, io.LimitReader(resp.Body, maxBytes), truncated)
 		return
 	}
 
@@ -236,12 +263,8 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	truncated := fi.Size() > maxBytes
-	if truncated {
-		f.Seek(-maxBytes, io.SeekEnd)
-	}
-	raw, _ := io.ReadAll(f)
-	renderViewPage(w, rel, logsDir+"/"+rel, raw, truncated)
+	start := max(fi.Size()-maxBytes, 0)
+	renderViewPage(w, rel, logsDir+"/"+rel, io.NewSectionReader(f, start, maxBytes), start > 0)
 }
 
 func logoHandler(w http.ResponseWriter, r *http.Request) {

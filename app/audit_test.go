@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,7 +148,8 @@ func TestTailIDWhileGrowing(t *testing.T) {
 }
 
 func TestTailFollowsMovedSymlink(t *testing.T) {
-	defer func(d time.Duration) { tailHeartbeat = d }(tailHeartbeat)
+	old := tailHeartbeat
+	t.Cleanup(func() { tailHeartbeat = old }) // after the streams have ended
 	tailHeartbeat = 100 * time.Millisecond
 	reset(t)
 	link := filepath.Join(logsDir, "app/current.log")
@@ -203,5 +207,119 @@ func TestOfflineAgentWithFolderGrants(t *testing.T) {
 	writeLog(t, "nginx/t.log", "2026-01-02 06:00:00 R-T\n")
 	if b := do("/api/search?q=R-T&path=web:/&from=2026-01-02+05:00", s, "").Body.String(); !strings.Contains(b, `"range"`) {
 		t.Errorf("no range in a merged search: %s", b)
+	}
+}
+
+// One user's burst waits behind itself, not in front of everybody else.
+func TestFairSlots(t *testing.T) {
+	bg := context.Background()
+	f := newFairSlots(2)
+	burst := make(chan error, 100)
+	ctx, cancel := context.WithCancel(bg)
+	for range 100 {
+		go func() { burst <- f.take(ctx, "greedy") }()
+	}
+	<-burst
+	<-burst
+	other := make(chan error, 1)
+	go func() { other <- f.take(bg, "other") }()
+	time.Sleep(50 * time.Millisecond)
+	f.release("greedy") // next in the main line is "other", not one of the 98
+	select {
+	case <-other:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the other user is still waiting")
+	}
+	f.release("other")
+	cancel()
+	for range 98 {
+		if <-burst == nil {
+			f.release("greedy")
+		}
+	}
+	f.release("greedy")
+	if len(f.slots) != 0 || len(f.users) != 0 {
+		t.Errorf("%d slots and %d users left", len(f.slots), len(f.users))
+	}
+}
+
+// A file that suddenly becomes huge must not block other tails.
+func TestTailHugeJump(t *testing.T) {
+	reset(t)
+	lines := openTail(t, "/tail-stream/team-a/app.log", "")
+	last := firstID(t, lines)
+	if !sawLine(lines, "data: A-LINE", 2*time.Second) {
+		t.Fatal("no first line")
+	}
+	if err := os.Truncate(filepath.Join(logsDir, "team-a/app.log"), 1<<40); err != nil {
+		t.Skip(err) // file system without sparse files
+	}
+	for range lines { // the server ends the stream
+	}
+	start := time.Now()
+	if !sawLine(openTail(t, "/tail-stream/team-b/secret.log", ""), "data: B-SECRET", 5*time.Second) || time.Since(start) > 2*time.Second {
+		t.Errorf("another tail took %s to open", time.Since(start))
+	}
+	if !sawLine(openTail(t, "/tail-stream/team-a/app.log?since="+last, ""), "event: skipped", 5*time.Second) {
+		t.Error("the jump is not announced")
+	}
+}
+
+func TestComplexRegexOnLongLine(t *testing.T) {
+	reset(t)
+	writeLog(t, "long.log", strings.Repeat("a", 1<<20)+"\n")
+	res, err := searchLogs(context.Background(), "long.log", SearchOptions{Query: strings.Repeat("[^z]{800}", 5) + "z", Regex: true})
+	if err != nil || res.Note == "" { // matching the whole line takes 24 s
+		t.Errorf("the line was not cut off: %+v %v", res, err)
+	}
+}
+
+func TestViewShowsExactText(t *testing.T) {
+	reset(t)
+	text := strings.Repeat("ж€😀\"</script>\\\x00\r\n", 20000) + "\xe2\x82" // ends in half a character
+	writeLog(t, `"LOG CONTENT".log`, text)
+	page := do("/view/%22LOG%20CONTENT%22.log", "", "").Body.String()
+	_, rest, _ := strings.Cut(page, "const rawContent = ")
+	js, _, ok := strings.Cut(rest, ";\n")
+	var got string
+	if err := json.Unmarshal([]byte(js), &got); !ok || err != nil || got != strings.ToValidUTF8(text[:len(text)-2], "")+"\ufffd\ufffd" {
+		t.Errorf("text changed: %v, %d bytes, want %d", err, len(got), len(text))
+	}
+	if strings.Count(page, "</script>") != 1 {
+		t.Error("log text can end the script")
+	}
+}
+
+// People are told apart in the search queue, also on agents and without logins.
+func TestUserKeys(t *testing.T) {
+	reset(t)
+	keys := map[string]bool{}
+	agent := httptest.NewServer(agentWithAuth("tok", func(w http.ResponseWriter, r *http.Request) {
+		keys[userKey(r.Context())] = true
+		writeJSON(w, 200, &SearchResult{})
+	}))
+	defer agent.Close()
+	remoteSourceOrder = []string{"web"}
+	remoteSources["web"] = &remoteSource{id: "web", apiBase: agent.URL, token: "tok", client: http.DefaultClient}
+	search := func(addr, session string) {
+		r := httptest.NewRequest("GET", "/api/search?q=x&path=web:/", nil)
+		r.RemoteAddr = addr
+		r.AddCookie(&http.Cookie{Name: "lv_session", Value: session})
+		w := httptest.NewRecorder()
+		testMux().ServeHTTP(w, r)
+		wantCode(t, addr, w, 200)
+	}
+	search("10.0.0.1:1", "")
+	search("10.0.0.1:2", "")
+	search("10.0.0.2:1", "")
+	if len(keys) != 2 {
+		t.Errorf("no login: %d keys for 2 addresses", len(keys))
+	}
+	clear(keys)
+	s := loginAs(t, "web:*")
+	search("10.0.0.1:1", s)
+	search("10.0.0.2:1", s)
+	if len(keys) != 1 {
+		t.Errorf("RBAC: %d keys for 1 user", len(keys))
 	}
 }

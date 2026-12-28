@@ -192,7 +192,7 @@ Then just ask: *"Check the api logs for errors in the last hour"* or *"Why is ng
 | `read_log` | Tail the last N lines, read a **time window** (`from` / `to`), or page by line with `offset` / `limit` (max 2000 lines per call, continue with `cursor`) |
 | `search_logs` | grep a file or whole folder — keyword or regex, case-insensitive by default, optional context lines, filename glob, and time window |
 
-Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. One reply holds at most 512 KB of log text. If a search result has `files_unreadable`, some files could not be read (no permission or damaged), so the result is incomplete. Only a few searches run at the same time (one per CPU, at least two); the rest take turns.
+Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. One reply holds at most 512 KB of log text. If a search result has `files_unreadable`, some files could not be read (no permission or damaged), so the result is incomplete. Only a few searches run at the same time (one per CPU, at least two); the rest take turns, and nobody can hold up the others by sending many.
 
 ### Time ranges
 

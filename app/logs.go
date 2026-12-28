@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -41,6 +42,7 @@ const (
 	lineCountLimit    = 256 << 20 // after a seek, line numbers are counted up to here
 	maxQueryBytes     = 1000
 	maxRegexSize      = 5000      // steps of a compiled regex; normal ones have under 200
+	maxMatchSteps     = 100 << 20 // regex size times line length, under a second
 	maxLateLines      = 1000      // entries after the time range in a row that end a scan
 	maxProbeTimes     = 1000      // timestamps compared per binary-search probe
 	maxResultBytes    = 512 << 10 // log text returned per read or search
@@ -117,7 +119,8 @@ func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 	} else if !st.Mode().IsRegular() && !st.IsDir() {
 		return nil, nil, errNotFile
 	}
-	f, err := root.Open(rel)
+	// O_NONBLOCK: a pipe may have been swapped in since the check above.
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, mapRootErr(err)
 	}
@@ -125,6 +128,10 @@ func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 	if err != nil {
 		f.Close()
 		return nil, nil, mapRootErr(err)
+	}
+	if !fi.Mode().IsRegular() && !fi.IsDir() {
+		f.Close()
+		return nil, nil, errNotFile
 	}
 	canon, err := canonicalLocalRel(root, rel)
 	if err == nil && relRoot(canon) != rel {
@@ -895,6 +902,7 @@ type SearchResult struct {
 	FilesSkipped    int           `json:"files_skipped,omitempty"`    // time filter: no timestamps or too old
 	FilesUnreadable int           `json:"files_unreadable,omitempty"` // no permission or damaged: results are incomplete
 	Matches         []SearchMatch `json:"matches"`
+	Note            string        `json:"note,omitempty"`
 	Truncated       bool          `json:"truncated"` // stopped early at the match/file limit
 }
 
@@ -910,30 +918,29 @@ type SearchOptions struct {
 
 // searchSlots limits how many searches scan files at once, so a burst of big
 // searches can't take all CPU time. Others wait in line for a free slot.
-var searchSlots = make(chan struct{}, max(2, runtime.GOMAXPROCS(0)))
+var searchSlots = newFairSlots(max(2, runtime.GOMAXPROCS(0)))
 
 // searchTurn is how long a search keeps its slot before it lines up again, so
 // small searches don't wait for big ones to finish. A variable for tests.
 var searchTurn = time.Second
 
 type searchSlot struct {
+	user  string
 	held  bool
 	since time.Time
 }
 
 func (s *searchSlot) take(ctx context.Context) error {
-	select {
-	case searchSlots <- struct{}{}:
-		s.held, s.since = true, time.Now()
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := searchSlots.take(ctx, s.user); err != nil {
+		return err
 	}
+	s.held, s.since = true, time.Now()
+	return nil
 }
 
 func (s *searchSlot) release() {
 	if s.held {
-		<-searchSlots
+		searchSlots.release(s.user)
 		s.held = false
 	}
 }
@@ -947,14 +954,15 @@ func (s *searchSlot) yield(ctx context.Context) error {
 }
 
 // matcher returns the line test for a search. Short patterns such as
-// "(a?){1000}" repeated can expand to gigabytes, so size is limited twice.
-func matcher(opt SearchOptions) (func([]byte) bool, error) {
+// "(a?){1000}" repeated can expand to gigabytes, so size is limited twice. A match
+// can't be interrupted, so big patterns only get the first maxLine bytes of a line.
+func matcher(opt SearchOptions) (match func([]byte) bool, maxLine int, err error) {
 	if len(opt.Query) > maxQueryBytes {
-		return nil, fmt.Errorf("query is too long (at most %d bytes)", maxQueryBytes)
+		return nil, 0, fmt.Errorf("query is too long (at most %d bytes)", maxQueryBytes)
 	}
 	if !opt.Regex && opt.CaseSensitive {
 		q := []byte(opt.Query)
-		return func(s []byte) bool { return bytes.Contains(s, q) }, nil
+		return func(s []byte) bool { return bytes.Contains(s, q) }, maxScanLineBytes, nil
 	}
 	pat := opt.Query
 	if !opt.Regex {
@@ -965,20 +973,20 @@ func matcher(opt SearchOptions) (func([]byte) bool, error) {
 	}
 	tree, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil {
-		return nil, errors.New("invalid query: " + err.Error())
+		return nil, 0, errors.New("invalid query: " + err.Error())
 	}
 	prog, err := syntax.Compile(tree.Simplify())
 	if err != nil {
-		return nil, errors.New("invalid query: " + err.Error())
+		return nil, 0, errors.New("invalid query: " + err.Error())
 	}
 	if len(prog.Inst) > maxRegexSize {
-		return nil, errors.New("regex is too complex; use fewer or smaller {n,m} repeats")
+		return nil, 0, errors.New("regex is too complex; use fewer or smaller {n,m} repeats")
 	}
 	re, err := regexp.Compile(pat)
 	if err != nil {
-		return nil, errors.New("invalid query: " + err.Error())
+		return nil, 0, errors.New("invalid query: " + err.Error())
 	}
-	return re.Match, nil
+	return re.Match, maxMatchSteps / len(prog.Inst), nil
 }
 
 // searchLocalLogs greps a file, or every file under a directory, for a keyword or
@@ -1018,13 +1026,13 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 	limit := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	ctxN := min(max(opt.Context, 0), maxContextLines)
 
-	slot := &searchSlot{}
+	slot := &searchSlot{user: userKey(ctx)}
 	if err := slot.take(ctx); err != nil {
 		return nil, err
 	}
 	defer slot.release()
 	// Compiled while holding a slot: a big pattern takes a lot of memory.
-	match, err := matcher(opt)
+	match, maxLine, err := matcher(opt)
 	if err != nil {
 		return nil, err
 	}
@@ -1088,7 +1096,17 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 				continue // only complete the context of earlier matches
 			}
 
-			if match(sc.text) {
+			text := sc.text
+			if len(text) > maxLine {
+				text = text[:maxLine]
+				res.Note = fmt.Sprintf("complex query: only the first %d KB of very long lines were searched", maxLine>>10)
+			}
+			if maxLine < maxScanLineBytes {
+				if err := slot.yield(ctx); err != nil { // reading alone is too rare a chance
+					return err
+				}
+			}
+			if match(text) {
 				if len(res.Matches) >= limit || size >= maxResultBytes {
 					res.Truncated = true
 					if len(pending) == 0 || size >= maxResultBytes {

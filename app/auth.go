@@ -234,7 +234,7 @@ func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 
 // passwordSlots limits how many password hashes are computed at once. They are
 // slow on purpose, so a login flood would otherwise take all CPU time.
-var passwordSlots = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
+var passwordSlots = newFairSlots(max(1, runtime.GOMAXPROCS(0)/2))
 
 func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	if authModeCurrent == authModeOpen { // no login, so no session to create
@@ -254,12 +254,11 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	// Wait for a slot before counting the attempt: someone who gives up waiting
 	// has not guessed a password.
 	if authModeCurrent == authModeRBAC {
-		select {
-		case passwordSlots <- struct{}{}:
-			defer func() { <-passwordSlots }()
-		case <-r.Context().Done():
+		addr := clientAddr(r)
+		if passwordSlots.take(r.Context(), addr) != nil {
 			return
 		}
+		defer passwordSlots.release(addr)
 	}
 
 	key := loginKeyFor(r, user)

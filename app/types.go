@@ -29,7 +29,6 @@ type ViewPageData struct {
 	FileName     string
 	FilePath     string
 	ContentJSON  template.JS
-	LineCount    int
 	Truncated    bool
 	DownloadURL  string
 	BrowseURL    string

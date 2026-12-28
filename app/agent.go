@@ -14,6 +14,9 @@ import (
 // Run with: logvault agent
 // Env: LOGS_DIR, AGENT_LISTEN (default :9090), AGENT_TOKEN (required)
 
+// userKeyHeader carries a hash of the central server's userKey to the agent.
+const userKeyHeader = "X-LogVault-User"
+
 func agentRequestAccess(r *http.Request) (*Access, error) {
 	s := r.URL.Query().Get("scope")
 	if s == "" {
@@ -44,7 +47,7 @@ func agentWithAuth(token string, next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, logErrStatus(err), err.Error())
 			return
 		}
-		next(w, r.WithContext(withPrincipal(r.Context(), &principal{name: "agent", access: acc})))
+		next(w, r.WithContext(withPrincipal(r.Context(), &principal{name: "agent", client: r.Header.Get(userKeyHeader), access: acc})))
 	}
 }
 

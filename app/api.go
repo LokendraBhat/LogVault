@@ -54,6 +54,9 @@ func requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized: send Authorization: Bearer <token>")
 			return
 		}
+		if authModeCurrent != authModeRBAC {
+			p.client = clientAddr(r)
+		}
 		r = r.WithContext(withPrincipal(r.Context(), p))
 		next(w, r)
 	}

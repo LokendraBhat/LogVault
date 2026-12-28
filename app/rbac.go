@@ -37,6 +37,7 @@ var (
 type principal struct {
 	name   string
 	access *Access
+	client string // tells people apart who share a name (no login, one login, one token)
 }
 
 type principalKey struct{}
@@ -48,6 +49,14 @@ func withPrincipal(ctx context.Context, p *principal) context.Context {
 func principalFromContext(ctx context.Context) *principal {
 	p, _ := ctx.Value(principalKey{}).(*principal)
 	return p
+}
+
+// userKey identifies who sent a request, for sharing search time fairly.
+func userKey(ctx context.Context) string {
+	if p := principalFromContext(ctx); p != nil {
+		return p.name + "\x00" + p.client
+	}
+	return ""
 }
 
 func accessFromContext(ctx context.Context) *Access {
