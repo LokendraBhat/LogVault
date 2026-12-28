@@ -22,8 +22,8 @@ services:
       BASE_PATH: "/logvault"
 
       # ── Optional: Basic Auth ──────────────────────────────────────────
-      # Remove or leave blank to run without authentication.
-      # Both AUTH_USER and AUTH_PASSWORD must be set to enable auth.
+      # To run without authentication, remove both lines. With only one of them
+      # set, LogVault refuses to start.
       AUTH_USER: "admin"
       # Put AUTH_PASSWORD=<your password> in a .env file next to this one.
       AUTH_PASSWORD: "${AUTH_PASSWORD:?set AUTH_PASSWORD in a .env file}"

@@ -114,7 +114,8 @@ Remote sources then appear at the root of the browser (for example `web-01:`), a
 - The agent exposes read-only `/v1/files`, `/v1/read`, `/v1/search`, `/v1/stat`, `/v1/download`, and `/v1/tail` endpoints protected by `AGENT_TOKEN` (constant-time bearer check).
 - Run agents only over a private network/VPN; for untrusted networks terminate TLS/mTLS in front of the agent. If that certificate comes from your own CA, mount the CA file into the central container and set `SSL_CERT_FILE` to its path; an untrusted certificate shows as "remote source unavailable". Do not send `AGENT_TOKEN` over plain HTTP across networks you don't trust.
 - `AGENT_TOKEN` opens every log under that agent's `LOGS_DIR`, so RBAC only protects access through the central server. Use a different token per agent.
-- If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI and API); it reconnects on the next request. A rejected agent token also shows as a 502, with the reason. No log data is stored centrally.
+- Update the agents together with the central server: reading, searching and tailing remote logs runs on the agent, so fixes apply only once it is updated.
+- If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI and API); it reconnects on the next request. A rejected agent token also shows as a 502, with the reason. A search or listing that takes the agent longer than 60 seconds returns HTTP 504; try a smaller folder or time range. No log data is stored centrally.
 
 ---
 
@@ -138,6 +139,8 @@ Click **⊞ Tail** to open the real-time log tail:
 - Only complete lines are sent — half-written lines are held until their newline arrives
 - Follows log rotation (rename + new file) and truncation (`copytruncate`), with a marker in the view
 - Auto-reconnects and resumes after the last line received; if lines were lost meanwhile (log rotated, or more than 8 MB written), a marker says so
+- Right after a rename, lines the app still writes to the old file are not shown
+- A tail of a symlink such as `current.log` moves to the new file when the link changes (checked every 15 seconds)
 - New lines are batched into one event per poll, keeping high-volume logs cheap to stream
 - Heartbeat every 15s keeps reverse proxies (nginx `proxy_read_timeout`) from dropping idle streams
 - Streams end after logout or session expiry (checked every 15 seconds)
@@ -192,7 +195,9 @@ Then just ask: *"Check the api logs for errors in the last hour"* or *"Why is ng
 | `read_log` | Tail the last N lines, read a **time window** (`from` / `to`), or page by line with `offset` / `limit` (max 2000 lines per call, continue with `cursor`) |
 | `search_logs` | grep a file or whole folder — keyword or regex, case-insensitive by default, optional context lines, filename glob, and time window |
 
-Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. One reply holds at most 512 KB of log text. If a search result has `files_unreadable`, some files could not be read (no permission or damaged), so the result is incomplete. Only a few searches run at the same time (one per CPU, at least two); the rest take turns, and nobody can hold up the others by sending many.
+Responses are capped (lines, matches, files scanned, line length) so a single call can't flood the AI's context. One reply holds at most 512 KB of log text. If a search result has `files_unreadable`, some files could not be read (no permission or damaged), so the result is incomplete. Only a few searches run at the same time (one per CPU, at least two); the rest take turns. Each user has their own place in the queue, so sending many searches does not hold up others; without RBAC, users are told apart by IP address.
+
+A search query can be at most 1000 bytes, and very complex regular expressions are rejected or only applied to the first part of very long lines. A `note` in the reply says when lines or times were left out.
 
 ### Time ranges
 
@@ -202,7 +207,9 @@ instead of only seeing the latest lines.
 - `from` (inclusive) / `to` (exclusive) accept `06:00` (today), `2026-12-10 06:00`, RFC 3339, `today`, `yesterday`, `-2h`, `30m ago`
 - Timestamps are detected automatically: ISO 8601 / `2026-12-10 06:00:01` (Laravel, Python, Go, JSON logs),
   syslog `Dec 10 06:00:01`, and nginx/Apache `[10/Dec/2026:06:00:01 +0000]`
-- Lines without a timestamp (stack traces) stay with the entry above them
+- The time can also be at the end of a JSON line (Docker, logrus); `UTC`, `GMT` and offsets such as `+05:45` in the line are respected
+- Lines without a timestamp (stack traces) stay with the entry above them, and so do indented lines that contain a date
+- For logs without a zone, windows around the autumn clock change can miss entries
 - On plain files the start time is found by binary search, so a window deep inside a multi-GB file is instant
 - Times without a zone use the container timezone — set `TZ` (e.g. `Asia/Kathmandu`) to match your logs
 
@@ -225,7 +232,7 @@ The same functionality as plain HTTP endpoints, for scripts and dashboards. Send
 | `GET /api/search` | `q` (required), `path`, `regex`, `case_sensitive`, `context`, `limit`, `glob`, `from`, `to` |
 
 ```bash
-TOKEN=...; HOST=http://localhost:8080
+TOKEN=...; HOST=http://localhost:8080/logvault   # without BASE_PATH: http://localhost:8080
 curl -H "Authorization: Bearer $TOKEN" "$HOST/api/files?recursive=true"
 curl -H "Authorization: Bearer $TOKEN" "$HOST/api/read?path=api/app.log&tail=100"
 curl -H "Authorization: Bearer $TOKEN" "$HOST/api/search?q=timeout|refused&regex=true&context=2"
@@ -277,7 +284,7 @@ Authentication is **disabled by default**. There are two ways to enable it: lega
 
 ### Legacy single-user login
 
-Set both env vars to enable the login page:
+Set both env vars to enable the login page (with only one of them, LogVault refuses to start):
 
 ```yaml
 environment:
@@ -345,7 +352,7 @@ All endpoints are prefixed with `BASE_PATH` when set (e.g. `/logvault/browse/`).
 | `GET /browse/<path>` | Browse a subdirectory |
 | `GET /view/<path>` | View full file content with search |
 | `GET /tail/<path>` | Live tail viewer page |
-| `GET /tail-stream/<path>` | SSE stream (used by tail page). `?n=` backlog lines (default 200, max 2000); resumes via `Last-Event-ID` or `?since=<byte offset>` |
+| `GET /tail-stream/<path>` | SSE stream (used by tail page). `?n=` backlog lines (default 200, max 2000); resumes via `Last-Event-ID` or `?since=<id of the last event>` (a plain byte offset also works) |
 | `GET /download/<path>` | Download a log file |
 | `GET /api/files` | JSON directory listing (API auth) |
 | `GET /api/read` | JSON read / tail of a file (API auth) |
@@ -379,6 +386,9 @@ Configuration is via environment variables plus optional `SOURCES_FILE` JSON.
 | `API_TOKEN` | _(unset)_ | Legacy global bearer token for `/api/*` and `/mcp`. Ignored when `RBAC_FILE` is set. See [AI Access](#ai-access-mcp-server). |
 | `TZ` | `UTC` | Timezone for log timestamps without a zone and for `from`/`to` like `06:00`. Zone data is built in. |
 | `LOGS_DIR` | `/app/logs` | Log root directory. Only needed when running the binary outside Docker. |
+| `AGENT_TOKEN` | _(required)_ | `logvault agent` only: bearer token the central server must send. |
+| `AGENT_LISTEN` | `:9090` | `logvault agent` only: address to listen on. |
+| `SSL_CERT_FILE` | _(built in)_ | CA file to trust for `https://` agents, if their certificate comes from your own CA. |
 
 ---
 
