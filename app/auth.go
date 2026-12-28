@@ -3,10 +3,12 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,15 @@ type authConfig struct {
 }
 
 var auth authConfig
+
+// legacyAuth builds the single-user login from AUTH_USER and AUTH_PASSWORD. Only
+// one of them is a mistake (a lost secret), which must not turn login off.
+func legacyAuth(user, pass string) (authConfig, error) {
+	if (user == "") != (pass == "") {
+		return authConfig{}, errors.New("set both AUTH_USER and AUTH_PASSWORD, or neither to run without login")
+	}
+	return authConfig{enabled: user != "", username: user, password: pass}, nil
+}
 
 type authMode int
 
@@ -221,6 +232,10 @@ func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 	loginTmpl.Execute(w, data)
 }
 
+// passwordSlots limits how many password hashes are computed at once. They are
+// slow on purpose, so a login flood would otherwise take all CPU time.
+var passwordSlots = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
+
 func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
@@ -247,7 +262,13 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 
 	ok := false
 	if authModeCurrent == authModeRBAC {
-		ok = rbac.verifyLogin(user, pass) != nil
+		select {
+		case passwordSlots <- struct{}{}:
+			ok = rbac.verifyLogin(user, pass) != nil
+			<-passwordSlots
+		case <-r.Context().Done():
+			return
+		}
 	} else {
 		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(auth.username)) == 1
 		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(auth.password)) == 1

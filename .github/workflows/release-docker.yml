@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-and-push:
-    if: github.event.release.target_commitish == 'main'
+    if: github.event.release.target_commitish == github.event.repository.default_branch
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,5 +44,7 @@ jobs:
         with:
           context: .
           push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ github.event.release.tag_name }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

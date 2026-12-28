@@ -150,11 +150,13 @@ func main() {
 			fmt.Println("Warning: " + w)
 		}
 	} else {
-		user := os.Getenv("AUTH_USER")
-		pass := os.Getenv("AUTH_PASSWORD")
-		if user != "" && pass != "" {
+		var err error
+		if auth, err = legacyAuth(os.Getenv("AUTH_USER"), os.Getenv("AUTH_PASSWORD")); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid login settings: %v\n", err)
+			os.Exit(1)
+		}
+		if auth.enabled {
 			authModeCurrent = authModeLegacy
-			auth = authConfig{enabled: true, username: user, password: pass}
 			fmt.Println("Auth enabled — login page active")
 		} else {
 			authModeCurrent = authModeOpen

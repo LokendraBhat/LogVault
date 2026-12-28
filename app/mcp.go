@@ -108,7 +108,8 @@ var mcpTools = []mcpTool{
 		Description: "Search one log file or every file under a folder for a keyword or regular expression (Go RE2 syntax), " +
 			"like grep. Returns matching lines with file path and line number, optionally with surrounding context lines. " +
 			"Case-insensitive by default. Use from/to to only search a time window (e.g. errors this morning: query=\"error\", from=\"06:00\", to=\"12:00\"); " +
-			"in folder searches, files with no timestamps or last modified before from are skipped.",
+			"in folder searches, files with no timestamps or last modified before from are skipped. " +
+			"If files_unreadable is set, some files could not be read, so no matches does not mean no errors.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

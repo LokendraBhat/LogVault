@@ -141,7 +141,7 @@ var browserTmpl = template.Must(template.New("browser").Parse(`<!DOCTYPE html>
     <div class="status-bar">
       <div class="dot"></div>
       <span>{{.Count}} item{{if ne .Count 1}}s{{end}}</span>
-      &nbsp;·&nbsp;<span class="tag">/app/logs{{if .SubPath}}/{{.SubPath}}{{end}}</span>
+      &nbsp;·&nbsp;<span class="tag">{{.DisplayPath}}</span>
     </div>
 
     {{if .Entries}}
@@ -390,11 +390,11 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       flushPending = false;
       if (!lineBuffer.length) return;
 
+      emptyMsg.style.display = 'none';
       const frag = document.createDocumentFragment();
       const toRemove = [];
 
       lineBuffer.forEach(text => {
-        if (lineCount === 0) emptyMsg.style.display = 'none';
         const el = document.createElement('div');
         styleEl(el, text);
         if (searchQuery && text.toLowerCase().includes(searchQuery.toLowerCase())) matchCount++;
@@ -417,6 +417,10 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
 
     function appendLine(text) {
       lineBuffer.push(text);
+      if (lineBuffer.length > MAX_LINES) { // hidden tab: no frames, so lines pile up
+        lineBuffer.shift();
+        lineCount++;
+      }
       if (!flushPending) {
         flushPending = true;
         requestAnimationFrame(flushLines);

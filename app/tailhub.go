@@ -54,7 +54,7 @@ var tailStreams = &tailHub{watchers: map[string]*tailWatcher{}}
 
 func (w *tailWatcher) run() {
 	defer w.root.Close()
-	defer w.f.Close()
+	defer func() { w.f.Close() }() // w.f changes on rotation
 	ticker := time.NewTicker(tailPollInterval)
 	defer ticker.Stop()
 	for {

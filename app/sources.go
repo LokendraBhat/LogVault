@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ const localSource = "local"
 var (
 	errUnknownSource     = errors.New("unknown source")
 	errRemoteUnavailable = errors.New("remote source unavailable")
+	errRemoteTimeout     = errors.New("the remote server took too long; try a smaller folder or a shorter time range")
 )
 
 type remoteSourceConfig struct {
@@ -348,7 +350,7 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 	desired := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	merged := &SearchResult{Query: opt.Query, Path: cleanRel, Matches: []SearchMatch{}}
 	var failed error
-	searched := false
+	searched, size := false, 0
 	for _, p := range prefixes {
 		remaining := desired - len(merged.Matches)
 		if remaining <= 0 {
@@ -359,9 +361,12 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 		o.Limit = remaining
 		res, err := remoteSearch(ctx, source, p, o, p)
 		if unusableGrant(err) {
+			if errors.Is(err, errNoPerm) {
+				merged.FilesUnreadable++
+			}
 			continue
 		}
-		if errors.Is(err, errRemoteUnavailable) {
+		if errors.Is(err, errRemoteUnavailable) || errors.Is(err, errRemoteTimeout) {
 			return nil, err
 		}
 		if err != nil {
@@ -374,15 +379,17 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 		searched = true
 		merged.FilesScanned += res.FilesScanned
 		merged.FilesSkipped += res.FilesSkipped
+		merged.FilesUnreadable += res.FilesUnreadable
 		merged.Truncated = merged.Truncated || res.Truncated
 		for _, m := range res.Matches {
-			if len(merged.Matches) >= desired {
+			if len(merged.Matches) >= desired || size >= maxResultBytes {
 				merged.Truncated = true
 				break
 			}
 			merged.Matches = append(merged.Matches, m)
+			size += m.size()
 		}
-		if len(merged.Matches) >= desired {
+		if len(merged.Matches) >= desired || size >= maxResultBytes {
 			merged.Truncated = true
 			break
 		}
@@ -451,6 +458,11 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 	req.Header.Set("Authorization", "Bearer "+src.token)
 	resp, err := src.client.Do(req)
 	if err != nil {
+		var ne net.Error
+		var op *net.OpError
+		if errors.As(err, &ne) && ne.Timeout() && !(errors.As(err, &op) && op.Op == "dial") {
+			return errRemoteTimeout // connected, but the work wasn't done in time
+		}
 		return fmt.Errorf("%w: %s", errRemoteUnavailable, source)
 	}
 	defer resp.Body.Close()
