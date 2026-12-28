@@ -1044,6 +1044,9 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 
 	size := 0 // log text collected so far
 	scanFile := func(path string, single bool) error {
+		if err := slot.yield(ctx); err != nil { // files can be skipped without reading much
+			return err
+		}
 		lf, err := openLog(ctx, path)
 		if err != nil {
 			return err

@@ -261,8 +261,12 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp strin
 		var errSub error
 		watch, sub, end, errSub = tailStreams.subscribe(rel, fi)
 		if errSub == nil {
-			log = f
-			break
+			if cur, err := f.Stat(); err == nil && cur.Size() >= pos || attempt >= 3 {
+				log = f
+				break
+			}
+			tailStreams.unsubscribe(watch, sub) // truncated since we chose pos
+			errSub = errTailChanged
 		}
 		f.Close()
 		if errSub == errTailChanged && attempt < 3 {

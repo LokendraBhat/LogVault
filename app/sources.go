@@ -622,7 +622,13 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope 
 	if v := r.URL.Query().Get("since"); v != "" {
 		q.Set("since", v)
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, src.apiBase+"/v1/tail?"+q.Encode(), nil)
+	// The agent sends a heartbeat, so a long silence means it hangs. Give up then,
+	// and the page reconnects.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	silence := time.AfterFunc(4*tailHeartbeat, cancel)
+	defer silence.Stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.apiBase+"/v1/tail?"+q.Encode(), nil)
 	if err != nil {
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
@@ -649,6 +655,7 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope 
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf) // the agent's heartbeat wakes idle streams
+		silence.Reset(4 * tailHeartbeat)
 		if !allowed() {
 			io.WriteString(w, tailExpired)
 			flusher.Flush()
