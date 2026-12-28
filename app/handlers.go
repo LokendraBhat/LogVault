@@ -169,7 +169,9 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, f)
 }
 
-func renderViewPage(w http.ResponseWriter, name, filePath string, raw []byte, truncated bool) {
+// renderViewPage shows raw. linkPath is the path used in URLs, displayPath the
+// one shown to the user.
+func renderViewPage(w http.ResponseWriter, linkPath, displayPath string, raw []byte, truncated bool) {
 	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lineCount := strings.Count(content, "\n") + 1
 	if strings.HasSuffix(content, "\n") {
@@ -179,13 +181,13 @@ func renderViewPage(w http.ResponseWriter, name, filePath string, raw []byte, tr
 	contentJSON, _ := json.Marshal(content)
 
 	data := ViewPageData{
-		FileName:     filepath.Base(name),
-		FilePath:     filePath,
+		FileName:     filepath.Base(linkPath),
+		FilePath:     displayPath,
 		ContentJSON:  template.JS(contentJSON),
 		LineCount:    lineCount,
 		Truncated:    truncated,
-		DownloadURL:  p("/download/" + filePath),
-		BrowseURL:    browseURLFromFilePath(filePath),
+		DownloadURL:  p("/download/" + linkPath),
+		BrowseURL:    browseURLFromFilePath(linkPath),
 		AuthEnabled:  auth.enabled,
 		LogoutAction: p("/logout"),
 		LogoURL:      logoURL,
@@ -233,7 +235,8 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 		} else if resp.ContentLength > int64(len(raw)) {
 			truncated = true
 		}
-		renderViewPage(w, rel, qualifyPath(source, rel), raw, truncated)
+		q := qualifyPath(source, rel)
+		renderViewPage(w, q, q, raw, truncated)
 		return
 	}
 

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,84 +33,116 @@ const (
 var authModeCurrent = authModeOpen
 
 // ── Login lockout ─────────────────────────────────────────────────────────────
-// Per-username failed-login counter (bounded in memory). Resets on process
-// restart, same as sessions — no persistence by design.
+// Failed logins are counted per client address and username, so a stranger
+// cannot lock somebody else out. Resets on process restart, same as sessions —
+// no persistence by design.
+
+const (
+	loginFirstLockout = time.Minute // doubles with every further failure
+	maxTrackedLogins  = 100000      // keeps memory bounded
+)
 
 var (
 	maxLoginAttempts = 5
-	loginLockout     = 24 * time.Hour
+	loginLockout     = time.Hour // longest single lockout
+
+	// trustProxy takes the client address from X-Forwarded-For (TRUST_PROXY).
+	trustProxy bool
 
 	loginMu       sync.Mutex
-	loginAttempts = map[string]*loginAttempt{}
-
-	// Keep memory bounded if someone tries many random usernames.
-	maxTrackedLoginNames = 1024
+	loginAttempts = map[loginKey]*loginAttempt{}
 )
+
+// loginKey is a hash, so long usernames cannot use up memory.
+type loginKey [sha256.Size]byte
 
 type loginAttempt struct {
 	count       int
+	last        time.Time
 	lockedUntil time.Time
 }
 
-func loginLockedFor(user string) bool {
+// clientAddr returns the client IP (the /64 network for IPv6, because one
+// client usually owns all of it).
+func clientAddr(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if trustProxy {
+		// Only the last entry was written by our proxy; the client can fake the rest.
+		if v := r.Header.Values("X-Forwarded-For"); len(v) > 0 {
+			last := v[len(v)-1]
+			host = strings.TrimSpace(last[strings.LastIndex(last, ",")+1:])
+		}
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is6() {
+		if net64, err := ip.Prefix(64); err == nil {
+			return net64.String()
+		}
+	}
+	return ip.String()
+}
+
+func loginKeyFor(r *http.Request, user string) loginKey {
+	return sha256.Sum256([]byte(clientAddr(r) + "\x00" + user))
+}
+
+// beginLogin counts a login attempt and reports whether it may go ahead. It
+// counts before the password is checked, so parallel guesses can't slip past
+// the limit; a successful login clears the count.
+func beginLogin(key loginKey, now time.Time) bool {
 	loginMu.Lock()
 	defer loginMu.Unlock()
-	st := loginAttempts[user]
-	if st == nil || st.lockedUntil.IsZero() {
+	stale := func(st *loginAttempt) bool {
+		return now.After(st.lockedUntil) && now.Sub(st.last) > loginLockout
+	}
+	st := loginAttempts[key]
+	if st != nil && now.Before(st.lockedUntil) {
 		return false
 	}
-	if time.Now().After(st.lockedUntil) {
-		delete(loginAttempts, user)
-		return false
+	if st == nil || stale(st) {
+		if st == nil && len(loginAttempts) >= maxTrackedLogins {
+			for k, v := range loginAttempts {
+				if stale(v) {
+					delete(loginAttempts, k)
+				}
+			}
+			for k, v := range loginAttempts {
+				if len(loginAttempts) < maxTrackedLogins {
+					break
+				}
+				if !now.Before(v.lockedUntil) {
+					delete(loginAttempts, k)
+				}
+			}
+			if len(loginAttempts) >= maxTrackedLogins {
+				return false // only active locks left: refuse rather than drop one
+			}
+		}
+		st = &loginAttempt{}
+		loginAttempts[key] = st
+	}
+	st.count++
+	st.last = now
+	if over := st.count - maxLoginAttempts; over >= 0 {
+		st.lockedUntil = now.Add(min(loginFirstLockout<<min(over, 20), loginLockout))
 	}
 	return true
 }
 
-func recordFailedLogin(user string) {
+func resetFailedLogins(key loginKey) {
 	loginMu.Lock()
 	defer loginMu.Unlock()
-	now := time.Now()
-	st := loginAttempts[user]
-	if st == nil {
-		if len(loginAttempts) >= maxTrackedLoginNames {
-			for k, v := range loginAttempts {
-				if now.After(v.lockedUntil) && !v.lockedUntil.IsZero() || v.count == 0 {
-					delete(loginAttempts, k)
-				}
-			}
-			if len(loginAttempts) >= maxTrackedLoginNames {
-				// drop one arbitrary entry to stay bounded
-				for k := range loginAttempts {
-					delete(loginAttempts, k)
-					break
-				}
-			}
-		}
-		st = &loginAttempt{}
-		loginAttempts[user] = st
-	}
-	if !st.lockedUntil.IsZero() && now.After(st.lockedUntil) {
-		st.count = 0
-		st.lockedUntil = time.Time{}
-	}
-	st.count++
-	if st.count >= maxLoginAttempts {
-		st.lockedUntil = now.Add(loginLockout)
-	}
+	delete(loginAttempts, key)
 }
 
-func resetFailedLogins(user string) {
-	loginMu.Lock()
-	defer loginMu.Unlock()
-	delete(loginAttempts, user)
-}
-
-// lockoutMessage reports the configured lockout window, not the live
-// remaining time — simpler to read, and doesn't hand an attacker an exact
-// countdown to when the lock lifts.
-func lockoutMessage() string {
-	return fmt.Sprintf("Too many failed login attempts. Contact administrator or Try again after %dh.", int(loginLockout.Hours()))
-}
+const lockoutMessage = "Too many failed login attempts. Wait a while and try again, or contact your administrator."
 
 // ── Auth middleware ───────────────────────────────────────────────────────────
 
@@ -118,42 +154,41 @@ func sessionToken(r *http.Request) string {
 	return c.Value
 }
 
+// sessionPrincipal returns who the browser session belongs to, or nil if the
+// request must log in first.
+func sessionPrincipal(r *http.Request) *principal {
+	if authModeCurrent == authModeOpen {
+		return &principal{access: allowAllAccess}
+	}
+	s, ok := sessionForToken(sessionToken(r))
+	if !ok {
+		return nil
+	}
+	if authModeCurrent == authModeRBAC {
+		u := rbac.hasUser(s.username)
+		if u == nil {
+			return nil
+		}
+		return &principal{name: u.name, access: u.access}
+	}
+	return &principal{name: "admin", access: allowAllAccess}
+}
+
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		switch authModeCurrent {
-		case authModeRBAC:
-			s, ok := sessionForToken(sessionToken(r))
-			if !ok {
-				http.Redirect(w, r, p("/login"), http.StatusFound)
-				return
-			}
-			u := rbac.hasUser(s.username)
-			if u == nil {
-				http.Redirect(w, r, p("/login"), http.StatusFound)
-				return
-			}
-			r = r.WithContext(withPrincipal(r.Context(), &principal{name: u.name, access: u.access}))
-		case authModeLegacy:
-			if auth.enabled && !validSession(sessionToken(r)) {
-				http.Redirect(w, r, p("/login"), http.StatusFound)
-				return
-			}
-			r = r.WithContext(withPrincipal(r.Context(), &principal{name: "admin", access: allowAllAccess}))
-		default:
-			r = r.WithContext(withPrincipal(r.Context(), &principal{name: "", access: allowAllAccess}))
+		pr := sessionPrincipal(r)
+		if pr == nil {
+			http.Redirect(w, r, p("/login"), http.StatusFound)
+			return
 		}
-		next(w, r)
+		next(w, r.WithContext(withPrincipal(r.Context(), pr)))
 	}
 }
 
 // ── Login / logout handlers ───────────────────────────────────────────────────
 
 func loginPageHandler(w http.ResponseWriter, r *http.Request) {
-	if authModeCurrent == authModeOpen {
-		http.Redirect(w, r, p("/browse/"), http.StatusFound)
-		return
-	}
-	if s, ok := sessionForToken(sessionToken(r)); ok && (authModeCurrent != authModeRBAC || rbac.hasUser(s.username) != nil) {
+	if sessionPrincipal(r) != nil {
 		http.Redirect(w, r, p("/browse/"), http.StatusFound)
 		return
 	}
@@ -178,10 +213,11 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	user := r.FormValue("username")
 	pass := r.FormValue("password")
 
-	if loginLockedFor(user) {
+	key := loginKeyFor(r, user)
+	if !beginLogin(key, time.Now()) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		loginTmpl.Execute(w, map[string]string{
-			"Error":       lockoutMessage(),
+			"Error":       lockoutMessage,
 			"LoginAction": p("/login"),
 			"LogoURL":     logoURL,
 			"SessionTTL":  sessionTTLLabel(),
@@ -199,7 +235,7 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 		ok = userOK && passOK
 	}
 	if ok {
-		resetFailedLogins(user)
+		resetFailedLogins(key)
 		token, err := newSession(user)
 		if err != nil {
 			fmt.Printf("Failed to create session: %v\n", err)
@@ -222,7 +258,6 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recordFailedLogin(user)
 	w.WriteHeader(http.StatusUnauthorized)
 	loginTmpl.Execute(w, map[string]string{
 		"Error":       "Invalid username or password",
