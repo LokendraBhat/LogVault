@@ -107,17 +107,11 @@ func (w *tailWatcher) pollLocked() {
 		return
 	}
 	if !os.SameFile(w.fi, cur) {
-		// Access was granted for this exact path. If it is now a symlink, it may
-		// lead to a folder the viewer can't read, so don't follow it.
-		if canon, err := canonicalLocalRel(w.root, w.rel); err != nil || canon != w.rel {
-			return
-		}
-		nf, err := w.root.Open(w.rel)
+		nf, nfi, err := openChecked(w.root, w.rel)
 		if err != nil {
 			return
 		}
-		nfi, err := nf.Stat()
-		if err != nil || nfi.IsDir() {
+		if nfi.IsDir() {
 			nf.Close()
 			return
 		}

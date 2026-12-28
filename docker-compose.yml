@@ -49,8 +49,9 @@ services:
       # The first lockout is 1 minute and doubles up to LOGIN_LOCKOUT_HOURS.
       MAX_LOGIN_ATTEMPTS: 5
       LOGIN_LOCKOUT_HOURS: 1
-      # Set to true only when every request comes through your reverse proxy:
-      # the client IP is then read from X-Forwarded-For.
+      # Behind a reverse proxy, set this to true (the client IP is then read from
+      # X-Forwarded-For) and publish the port as "127.0.0.1:8080:8080", so nobody
+      # can skip the proxy and fake their IP.
       #TRUST_PROXY: "true"
 
       # ── Optional: JSON API + MCP server for AI assistants ─────────────
