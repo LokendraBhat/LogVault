@@ -237,6 +237,10 @@ func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 var passwordSlots = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
 
 func loginPostHandler(w http.ResponseWriter, r *http.Request) {
+	if authModeCurrent == authModeOpen { // no login, so no session to create
+		http.Redirect(w, r, p("/browse/"), http.StatusFound)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)

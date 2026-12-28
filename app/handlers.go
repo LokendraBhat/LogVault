@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"mime"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -84,6 +85,12 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 	browserTmpl.Execute(w, data)
 }
 
+// attachment is the Content-Disposition value for downloading rel, with quotes
+// and non-English letters in the name encoded.
+func attachment(rel string) string {
+	return mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(rel)})
+}
+
 func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, p("/download/"))
 	source, rel := splitSourcePath(name)
@@ -110,7 +117,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 			httpLogError(w, r, errRemoteUnavailable)
 			return
 		}
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
+		w.Header().Set("Content-Disposition", attachment(rel))
 		w.Header().Set("Content-Type", "application/octet-stream")
 		if cl := resp.Header.Get("Content-Length"); cl != "" {
 			w.Header().Set("Content-Length", cl)
@@ -136,7 +143,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
+	w.Header().Set("Content-Disposition", attachment(rel))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")  // logs grow: never reuse an old copy
 	http.ServeContent(w, r, "", fi.ModTime(), f) // supports resuming
