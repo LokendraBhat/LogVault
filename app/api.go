@@ -75,7 +75,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 // logErrStatus maps log-access errors to HTTP status codes.
 func logErrStatus(err error) int {
 	switch {
-	case errors.Is(err, errOutside):
+	case errors.Is(err, errOutside), errors.Is(err, errNoPerm):
 		return http.StatusForbidden
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound

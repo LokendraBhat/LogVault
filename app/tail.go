@@ -309,12 +309,16 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			if idx < 0 {
 				break
 			}
-			emitLine(pending[:idx])
+			// Remove the line first: emitLine may flush, and the event's id must
+			// point past this line or it is sent again after a reconnect.
+			line := pending[:idx]
 			pending = pending[idx+1:]
+			emitLine(line)
 		}
 		if len(pending) >= tailMaxLineBytes {
-			emitLine(pending)
-			pending = pending[:0]
+			line := pending
+			pending = nil
+			emitLine(line)
 		}
 		pending = append([]byte(nil), pending...) // don't pin the old backing array
 		return true
@@ -332,8 +336,9 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			return true
 		}
 		if len(pending) > 0 {
-			emitLine(pending)
+			line := pending
 			pending = nil
+			emitLine(line)
 		}
 		flushEvent() // old file's lines carry the old file's offset
 		pos = 0

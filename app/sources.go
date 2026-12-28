@@ -285,10 +285,10 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 	return res, nil
 }
 
-// unusableGrant reports a granted remote folder that is missing or a symlink.
+// unusableGrant reports a granted remote folder that is missing, unreadable or a symlink.
 // It must not hide results from the user's other folders.
 func unusableGrant(err error) bool {
-	return errors.Is(err, errNotFound) || errors.Is(err, errOutside)
+	return errors.Is(err, errNotFound) || errors.Is(err, errOutside) || errors.Is(err, errNoPerm)
 }
 
 func remoteExactScope(ctx context.Context, source, rel string) (clean, scope string, err error) {
@@ -418,6 +418,9 @@ func remoteStatusError(source string, resp *http.Response) error {
 	case http.StatusNotFound:
 		return errNotFound
 	case http.StatusForbidden:
+		if msg == errNoPerm.Error() {
+			return errNoPerm
+		}
 		return errOutside
 	case http.StatusUnauthorized:
 		return fmt.Errorf("%w: %s rejected the agent token", errRemoteUnavailable, source)

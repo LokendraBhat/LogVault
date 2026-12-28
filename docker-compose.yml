@@ -8,7 +8,7 @@ services:
       ## Format should be <host-logdir-path>:/app/logs/<service-or-appname>
       - /var/log:/app/logs/system:ro
       ## Optional: mount a local logo file for LOGO_PATH below
-      - ./app/logo.png:/app/logo.png:ro
+      # - ./logo.png:/app/logo.png:ro
     # The image runs as non-root 65532:65532 and mounted logs must be readable by it.
     # Either set user to the app's own non-root UID:GID (e.g. "1000:1000"), or
     # uncomment host log groups below (directories need r-x, files r; logs stay :ro).
@@ -36,7 +36,7 @@ services:
       # LOGO_URL: "https://example.com/logo.png"
       # Option B: a file mounted into the container (see volumes above) —
       # served publicly at /logo and takes priority over LOGO_URL.
-      LOGO_PATH: "/app/logo.png"
+      # LOGO_PATH: "/app/logo.png"
 
       # ── Optional: session lifetime in hours (default 8) ───────────────
       #SESSION_TTL_HOURS: 12

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -43,6 +44,7 @@ const (
 var (
 	errOutside  = errors.New(errPathOutsideMsg)
 	errNotFound = errors.New("path not found")
+	errNoPerm   = errors.New("the server has no file permission to read this path")
 	errIsDir    = errors.New("path is a directory, not a file")
 )
 
@@ -54,6 +56,9 @@ func mapRootErr(err error) error {
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return errNotFound
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return errNoPerm
 	}
 	return errOutside
 }
@@ -842,6 +847,10 @@ type SearchOptions struct {
 	From, To      string // optional time range
 }
 
+// searchSlots limits how many searches scan files at once, so a burst of big
+// searches can't take all CPU time. Others wait for a free slot.
+var searchSlots = make(chan struct{}, max(2, runtime.GOMAXPROCS(0)))
+
 // searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
 func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
@@ -899,6 +908,13 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 
 	limit := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	ctxN := min(max(opt.Context, 0), maxContextLines)
+
+	select {
+	case searchSlots <- struct{}{}:
+		defer func() { <-searchSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	res := &SearchResult{Query: opt.Query, Path: canonRoot, Matches: []SearchMatch{}}
 	if tr.active() {
