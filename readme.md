@@ -112,7 +112,7 @@ On the central instance, mount a sources file and set `SOURCES_FILE=/app/sources
 Remote sources then appear at the root of the browser (for example `web-01:`), and paths can be source-qualified everywhere: `/browse/web-01:/nginx`, `/api/read?path=web-01:/nginx/access.log`, `/view/web-01:/nginx/access.log`. Local paths work unchanged (or explicitly with `local:/...`).
 
 - The agent exposes read-only `/v1/files`, `/v1/read`, `/v1/search`, `/v1/stat`, `/v1/download`, and `/v1/tail` endpoints protected by `AGENT_TOKEN` (constant-time bearer check).
-- Run agents only over a private network/VPN; for untrusted networks terminate TLS/mTLS in front of the agent. Do not send `AGENT_TOKEN` over plain HTTP across networks you don't trust.
+- Run agents only over a private network/VPN; for untrusted networks terminate TLS/mTLS in front of the agent. If that certificate comes from your own CA, mount the CA file into the central container and set `SSL_CERT_FILE` to its path; an untrusted certificate shows as "remote source unavailable". Do not send `AGENT_TOKEN` over plain HTTP across networks you don't trust.
 - `AGENT_TOKEN` opens every log under that agent's `LOGS_DIR`, so RBAC only protects access through the central server. Use a different token per agent.
 - If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI and API); it reconnects on the next request. A rejected agent token also shows as a 502, with the reason. No log data is stored centrally.
 
