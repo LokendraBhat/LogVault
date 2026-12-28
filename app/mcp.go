@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -282,9 +283,12 @@ func mcpCallTool(ctx context.Context, name string, raw json.RawMessage) (any, *r
 			"isError": true,
 		}, nil
 	}
-	text, _ := json.Marshal(out)
+	var text strings.Builder
+	enc := json.NewEncoder(&text)
+	enc.SetEscapeHTML(false) // keeps XML and HTML logs small and readable
+	enc.Encode(out)
 	return map[string]any{
-		"content":           []map[string]any{{"type": "text", "text": string(text)}},
+		"content":           []map[string]any{{"type": "text", "text": strings.TrimSpace(text.String())}},
 		"structuredContent": out,
 	}, nil
 }

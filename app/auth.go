@@ -251,6 +251,17 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 	user := r.FormValue("username")
 	pass := r.FormValue("password")
 
+	// Wait for a slot before counting the attempt: someone who gives up waiting
+	// has not guessed a password.
+	if authModeCurrent == authModeRBAC {
+		select {
+		case passwordSlots <- struct{}{}:
+			defer func() { <-passwordSlots }()
+		case <-r.Context().Done():
+			return
+		}
+	}
+
 	key := loginKeyFor(r, user)
 	if !beginLogin(key, time.Now()) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -266,13 +277,7 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 
 	ok := false
 	if authModeCurrent == authModeRBAC {
-		select {
-		case passwordSlots <- struct{}{}:
-			ok = rbac.verifyLogin(user, pass) != nil
-			<-passwordSlots
-		case <-r.Context().Done():
-			return
-		}
+		ok = rbac.verifyLogin(user, pass) != nil
 	} else {
 		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(auth.username)) == 1
 		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(auth.password)) == 1
