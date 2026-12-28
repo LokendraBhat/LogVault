@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -315,6 +316,35 @@ func TestTailRotation(t *testing.T) {
 	}
 }
 
+// Every event id must be the offset right after the lines sent so far, or lines
+// repeat after a reconnect. Large output is flushed in several events.
+func TestTailEventIDs(t *testing.T) {
+	reset(t)
+	s := loginAs(t, "local:/team-a")
+	line := strings.Repeat("x", 299)
+	writeLog(t, "team-a/app.log", strings.Repeat(line+"\n", 2000))
+	pos, events, seen := -1, 0, 0
+	for l := range openTail(t, "/tail-stream/team-a/app.log?n=2000", s) {
+		if id, ok := strings.CutPrefix(l, "id: "); ok {
+			n, _ := strconv.Atoi(id)
+			// The id line comes before its data lines, so compare one event later.
+			if pos >= 0 && events > 0 && pos != seen*300 {
+				t.Fatalf("event %d has id %d after %d bytes of lines", events, pos, seen*300)
+			}
+			pos = n
+			events++
+		} else if l == "data: "+line {
+			seen++
+		}
+		if seen == 2000 {
+			break
+		}
+	}
+	if events < 3 || pos != 2000*300 {
+		t.Errorf("events %d, last id %d", events, pos)
+	}
+}
+
 // A user who can write to their own log folder swaps a file and a symlink while
 // downloading it. The check and the open must agree on the file.
 func TestSymlinkSwapRace(t *testing.T) {
@@ -506,6 +536,59 @@ func TestSearchStopsWhenCancelled(t *testing.T) {
 	cancel()
 	if _, err := r.ReadByte(); err != context.Canceled {
 		t.Errorf("read after cancel: %v", err)
+	}
+}
+
+func TestSearchWaitsForSlot(t *testing.T) {
+	reset(t)
+	for range cap(searchSlots) {
+		searchSlots <- struct{}{}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := searchLogs(context.Background(), "", SearchOptions{Query: "LINE"})
+		done <- err
+	}()
+	select {
+	case <-done:
+		t.Error("search ran although all slots were taken")
+	case <-time.After(200 * time.Millisecond):
+	}
+	for range cap(searchSlots) {
+		<-searchSlots
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("search did not start when a slot became free")
+	}
+	if len(searchSlots) != 0 {
+		t.Error("search kept its slot")
+	}
+}
+
+func TestUnreadableFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	reset(t)
+	startAgent(t)
+	dir := filepath.Join(logsDir, "locked")
+	os.Mkdir(dir, 0)
+	defer os.Chmod(dir, 0755)
+	for _, u := range []string{"/browse/locked", "/api/files?path=locked", "/browse/web:/locked", "/api/files?path=web:/locked"} {
+		w := do(u, "", "")
+		wantCode(t, u, w, 403)
+		if !strings.Contains(w.Body.String(), "no file permission") {
+			t.Errorf("%s: unclear message: %s", u, w.Body.String())
+		}
+	}
+	s := loginAs(t, "local:/team-a")
+	if b := do("/browse/locked", s, "").Body.String(); strings.Contains(b, "file permission") {
+		t.Error("a user without a grant learns about the folder")
 	}
 }
 

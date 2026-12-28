@@ -14,6 +14,8 @@ func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, errOutside):
 		http.Error(w, "Access denied", http.StatusForbidden)
+	case errors.Is(err, errNoPerm):
+		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, errRemoteUnavailable):
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	default:
