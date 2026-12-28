@@ -613,6 +613,7 @@ func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, a
 		return res, nil
 	}
 
+	seen := map[string]bool{} // a symlink and its target are one file
 	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -633,9 +634,10 @@ func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, a
 			}
 			return nil
 		}
-		if !access.Allows(localSource, canon) {
+		if !access.Allows(localSource, canon) || seen[canon] {
 			return nil
 		}
+		seen[canon] = true
 		if len(res.Entries) >= maxListEntries {
 			res.Truncated = true
 			return fs.SkipAll
@@ -985,6 +987,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		return res, ctx.Err()
 	}
 
+	seen := map[string]bool{} // a symlink and its target are one file
 	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1005,9 +1008,10 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			}
 			return nil
 		}
-		if !access.Allows(localSource, canon) {
+		if !access.Allows(localSource, canon) || seen[canon] {
 			return nil
 		}
+		seen[canon] = true
 		if res.Truncated {
 			return fs.SkipAll
 		}

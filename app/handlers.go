@@ -134,6 +134,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-cache")  // logs grow: never reuse an old copy
 	http.ServeContent(w, r, "", fi.ModTime(), f) // supports resuming
 }
 

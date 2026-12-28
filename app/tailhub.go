@@ -108,6 +108,16 @@ func (w *tailWatcher) pollLocked() {
 	}
 	if !os.SameFile(w.fi, cur) {
 		nf, nfi, err := openChecked(w.root, w.rel)
+		if errors.Is(err, errOutside) {
+			// The path is now a symlink. End the streams; clients reconnect from
+			// the start of the new file, and access is checked again.
+			w.broadcastLocked(tailEvent{rotated: true, reason: "rotated"})
+			for sub := range w.subs {
+				delete(w.subs, sub)
+				close(sub.ch)
+			}
+			return
+		}
 		if err != nil {
 			return
 		}

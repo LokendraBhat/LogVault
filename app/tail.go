@@ -79,6 +79,10 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 
 // ── Live tail stream ─────────────────────────────────────────────────────────
 
+// tailExpired tells the page to reload, which leads to the login page. The
+// leading blank line ends an event that was cut off in the middle.
+const tailExpired = "\n\nevent: expired\ndata: login\n\n"
+
 // tailHeartbeat keeps proxies from closing idle streams. A variable for tests.
 var tailHeartbeat = 15 * time.Second
 
@@ -382,6 +386,8 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			flushEvent()
 		case <-heartbeat.C:
 			if !allowed() {
+				io.WriteString(w, tailExpired)
+				flusher.Flush()
 				return
 			}
 			flushEvent()
