@@ -112,9 +112,12 @@ func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 		return nil, nil, mapRootErr(err)
 	}
 	canon, err := canonicalLocalRel(root, rel)
-	if err != nil || relRoot(canon) != rel {
+	if err == nil && relRoot(canon) != rel {
+		err = errOutside
+	}
+	if err != nil {
 		f.Close()
-		return nil, nil, errOutside
+		return nil, nil, err
 	}
 	if cur, err := root.Lstat(rel); err != nil || !os.SameFile(fi, cur) {
 		f.Close()
@@ -223,9 +226,6 @@ func resolveLocalAuthorized(rel string, access *Access, allowAncestor bool) (can
 		return "", "", err
 	}
 	defer root.Close()
-	if access == nil {
-		access = allowAllAccess
-	}
 	canon, err := canonicalLocalRel(root, clean)
 	if err != nil {
 		if !access.AllowsOrAncestor(localSource, canon) {
@@ -247,6 +247,7 @@ func resolveLocalAuthorized(rel string, access *Access, allowAncestor bool) (can
 
 type logFile struct {
 	ctx  context.Context // reading stops when it is cancelled
+	slot *searchSlot     // set while searching: long scans take turns
 	path string
 	info fs.FileInfo
 	f    *os.File
@@ -278,13 +279,19 @@ func (lf *logFile) Close() {
 
 // ctxReader fails once ctx is cancelled, so scans stop when the client leaves.
 type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
+	ctx  context.Context
+	slot *searchSlot
+	r    io.Reader
 }
 
 func (c ctxReader) Read(b []byte) (int, error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
+	}
+	if c.slot != nil {
+		if err := c.slot.yield(c.ctx); err != nil {
+			return 0, err
+		}
 	}
 	return c.r.Read(b)
 }
@@ -294,9 +301,9 @@ func (c ctxReader) Read(b []byte) (int, error) {
 func (lf *logFile) reader(start int64) (*bufio.Reader, error) {
 	size := lf.info.Size()
 	if !lf.gz {
-		return bufio.NewReaderSize(ctxReader{lf.ctx, io.NewSectionReader(lf.f, start, size-start)}, 64<<10), nil
+		return bufio.NewReaderSize(ctxReader{lf.ctx, lf.slot, io.NewSectionReader(lf.f, start, size-start)}, 64<<10), nil
 	}
-	zr, err := gzip.NewReader(ctxReader{lf.ctx, io.NewSectionReader(lf.f, 0, size)})
+	zr, err := gzip.NewReader(ctxReader{lf.ctx, lf.slot, io.NewSectionReader(lf.f, 0, size)})
 	if err != nil {
 		return nil, errors.New("cannot read gzip file: " + err.Error())
 	}
@@ -537,9 +544,6 @@ type ListResult struct {
 // and returns files only. With withTimes=true each file gets the timestamps of
 // its first and last log line, to find which (rotated) file covers a period.
 func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, access *Access) (*ListResult, error) {
-	if access == nil {
-		access = allowAllAccess
-	}
 	canonRoot, dirAbs, err := resolveLocalAuthorized(rel, access, true)
 	if err != nil {
 		return nil, err
@@ -848,17 +852,48 @@ type SearchOptions struct {
 }
 
 // searchSlots limits how many searches scan files at once, so a burst of big
-// searches can't take all CPU time. Others wait for a free slot.
+// searches can't take all CPU time. Others wait in line for a free slot.
 var searchSlots = make(chan struct{}, max(2, runtime.GOMAXPROCS(0)))
+
+// searchTurn is how long a search keeps its slot before it lines up again, so
+// small searches don't wait for big ones to finish. A variable for tests.
+var searchTurn = time.Second
+
+type searchSlot struct {
+	held  bool
+	since time.Time
+}
+
+func (s *searchSlot) take(ctx context.Context) error {
+	select {
+	case searchSlots <- struct{}{}:
+		s.held, s.since = true, time.Now()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *searchSlot) release() {
+	if s.held {
+		<-searchSlots
+		s.held = false
+	}
+}
+
+func (s *searchSlot) yield(ctx context.Context) error {
+	if time.Since(s.since) < searchTurn {
+		return nil
+	}
+	s.release()
+	return s.take(ctx)
+}
 
 // searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
 func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
 	if opt.Query == "" {
 		return nil, errors.New("query is required")
-	}
-	if access == nil {
-		access = allowAllAccess
 	}
 	canonRoot, rootAbs, err := resolveLocalAuthorized(rel, access, true)
 	if err != nil {
@@ -909,12 +944,11 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 	limit := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	ctxN := min(max(opt.Context, 0), maxContextLines)
 
-	select {
-	case searchSlots <- struct{}{}:
-		defer func() { <-searchSlots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	slot := &searchSlot{}
+	if err := slot.take(ctx); err != nil {
+		return nil, err
 	}
+	defer slot.release()
 
 	res := &SearchResult{Query: opt.Query, Path: canonRoot, Matches: []SearchMatch{}}
 	if tr.active() {
@@ -926,6 +960,7 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		if err != nil {
 			return err
 		}
+		lf.slot = slot
 		defer lf.Close()
 		var parse tsParser
 		if tr.active() {
