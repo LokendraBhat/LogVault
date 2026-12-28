@@ -22,8 +22,8 @@ import (
 const localSource = "local"
 
 var (
-	errUnknownSource      = errors.New("unknown source")
-	errRemoteUnavailable  = errors.New("remote source unavailable")
+	errUnknownSource     = errors.New("unknown source")
+	errRemoteUnavailable = errors.New("remote source unavailable")
 )
 
 type remoteSourceConfig struct {
