@@ -64,11 +64,17 @@ Alternatively, set `user` to the app's own non-root UID:GID (e.g. `"1000:1000"`)
 
 ### 2. Run
 
+`docker-compose.yml` enables login as `admin` but ships no password. Put one in a `.env` file next to it, or compose refuses to start:
+
+```bash
+AUTH_PASSWORD=your-secret-password
+```
+
 ```bash
 docker compose up -d
 ```
 
-Open [http://localhost:8080](http://localhost:8080)
+Open [http://localhost:8080/logvault/](http://localhost:8080/logvault/) (the sample config sets `BASE_PATH: "/logvault"`)
 
 ---
 
@@ -107,7 +113,8 @@ Remote sources then appear at the root of the browser (for example `web-01:`), a
 
 - The agent exposes read-only `/v1/files`, `/v1/read`, `/v1/search`, `/v1/stat`, `/v1/download`, and `/v1/tail` endpoints protected by `AGENT_TOKEN` (constant-time bearer check).
 - Run agents only over a private network/VPN; for untrusted networks terminate TLS/mTLS in front of the agent. Do not send `AGENT_TOKEN` over plain HTTP across networks you don't trust.
-- If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI); it reconnects on the next request. No log data is stored centrally.
+- `AGENT_TOKEN` opens every log under that agent's `LOGS_DIR`, so RBAC only protects access through the central server. Use a different token per agent.
+- If an agent is offline or unreachable, that source returns an error (HTTP 502 in the central UI and API); it reconnects on the next request. A rejected agent token also shows as a 502, with the reason. No log data is stored centrally.
 
 ---
 
@@ -133,6 +140,7 @@ Click **⊞ Tail** to open the real-time log tail:
 - Auto-reconnects and resumes from the exact byte offset, so no lines are lost during a disconnect
 - New lines are batched into one event per poll, keeping high-volume logs cheap to stream
 - Heartbeat every 15s keeps reverse proxies (nginx `proxy_read_timeout`) from dropping idle streams
+- Streams end after logout or session expiry (checked every 15 seconds)
 - **Filter** input in the toolbar — matching lines are highlighted, non-matching lines are dimmed
 - **↺ Clear** button clears the view and keeps following from the current position
 
@@ -200,7 +208,7 @@ instead of only seeing the latest lines.
 
 ### Rotated & compressed logs
 
-Gzipped files (`app.log.2.gz`) are decompressed transparently by all tools. If a window isn't in `app.log`,
+Gzipped files (`app.log.2.gz`) are decompressed transparently by all tools and the JSON API; the web UI only offers **Download** for them. If a window isn't in `app.log`,
 the response says so and `list_logs` with `time_range=true` shows which rotated file covers it.
 
 ---
@@ -223,6 +231,8 @@ curl -H "Authorization: Bearer $TOKEN" "$HOST/api/read?path=api/app.log&tail=100
 curl -H "Authorization: Bearer $TOKEN" "$HOST/api/search?q=timeout|refused&regex=true&context=2"
 curl -H "Authorization: Bearer $TOKEN" "$HOST/api/read?path=api/app.log&from=06:00&to=12:00"
 ```
+
+Listing the top level (empty `path`) also shows remote sources such as `web-01:`. Recursive listing and search of the root cover only the local source; pass `web-01:/` to cover a remote one. The MCP tools behave the same way.
 
 | Auth setup | API / MCP access |
 | --- | --- |
@@ -256,6 +266,8 @@ environment:
 ```
 
 All internal links, redirects, breadcrumbs, form actions, and cookie paths are automatically prefixed.
+
+Set `TRUST_PROXY=true` so login lockout sees the real client IP (the last `X-Forwarded-For` entry); without it, all clients share the proxy's IP. Set it only when all traffic comes through your own proxy, otherwise clients can fake their IP. For HTTPS sites, also set `COOKIE_SECURE=true`.
 
 ---
 
@@ -306,9 +318,10 @@ docker run --rm ghcr.io/tspry/logvault:latest new-token
 ```
 
 - Effective grants are `user.allow` plus all listed groups' `allow`.
-- Grant forms: `"*"` (everything), `"source:*"` (whole source), `"source:/folder"` (folder subtree). `local` is the local log root; remote agent IDs come from `SOURCES_FILE`. Prefix matching is folder-boundary aware (`/api` does not match `/api2`).
+- Grant forms: `"*"` (everything), `"source:*"` (whole source), `"source:/folder"` (folder subtree). `local` is the local log root; remote agent IDs come from `SOURCES_FILE`. Prefix matching is folder-boundary aware (`/api` does not match `/api2`), and folder names may contain spaces.
 - Missing grants mean no access (deny by default). Users without grants see nothing.
-- Changes require a container restart; in-memory sessions reset. Invalid or unknown config fails startup.
+- Granting a folder that is itself a symlink does not work; grant its target instead. Startup prints a warning for granted local folders that are symlinks or don't exist.
+- Keep `rbac.json` and `sources.json` out of git (this repo's `.gitignore` covers both). Changes require a container restart; in-memory sessions reset. Invalid or unknown config fails startup.
 - Per-user tokens work as `Authorization: Bearer <token>` on `/api/*` and `/mcp` and inherit that user's permissions. In RBAC mode the legacy global `API_TOKEN` is ignored.
 - Permissions are enforced across the UI, downloads, live tail, JSON API, MCP tools, and remote agent scopes, including symlinks that point outside a granted folder.
 
@@ -359,8 +372,10 @@ Configuration is via environment variables plus optional `SOURCES_FILE` JSON.
 | `LOGO_URL` | _(unset)_ | Image URL or `data:` URI to use as the logo instead of the default icon. Shown on the login page, navbar, tail, and viewer pages. Ignored if `LOGO_PATH` is also set. |
 | `LOGO_PATH` | _(unset)_ | Path to a logo file mounted into the container (e.g. `/app/logo.png`). Served publicly at `/logo`; takes priority over `LOGO_URL`. |
 | `SESSION_TTL_HOURS` | `8` | Session lifetime in hours before requiring re-login. |
-| `MAX_LOGIN_ATTEMPTS` | `5` | Failed login attempts per username before that account is temporarily locked. |
-| `LOGIN_LOCKOUT_HOURS` | `24` | How long a locked username stays blocked after hitting `MAX_LOGIN_ATTEMPTS`. Resets on restart. |
+| `MAX_LOGIN_ATTEMPTS` | `5` | Failed login attempts per client IP + username (IPv6: per /64) before a temporary lockout. |
+| `LOGIN_LOCKOUT_HOURS` | `1` | Longest lockout. The first one is 1 minute and doubles with each further failure up to this. Resets on restart. |
+| `TRUST_PROXY` | `false` | Take the client IP from the last `X-Forwarded-For` entry. Set only when all traffic comes through your own reverse proxy. |
+| `COOKIE_SECURE` | `false` | Set the `Secure` flag on the session cookie. Use for HTTPS sites. |
 | `API_TOKEN` | _(unset)_ | Legacy global bearer token for `/api/*` and `/mcp`. Ignored when `RBAC_FILE` is set. See [AI Access](#ai-access-mcp-server). |
 | `TZ` | `UTC` | Timezone for log timestamps without a zone and for `from`/`to` like `06:00`. Zone data is built in. |
 | `LOGS_DIR` | `/app/logs` | Log root directory. Only needed when running the binary outside Docker. |
@@ -398,7 +413,7 @@ This makes each service appear as a top-level folder in the browser.
 - Path traversal is rejected and files are opened through `os.Root`, confined to the logs root, so symlinks or junctions escaping the root are rejected
 - No shell or OS utilities inside the final image — minimal attack surface; the container runs as non-root (`USER 65532:65532`)
 - Session tokens are 16-byte cryptographically random hex strings
-- Session cookie is `HttpOnly` and `SameSite=Lax`; serve over HTTPS and set the `Secure` flag at the reverse proxy
+- Session cookie is `HttpOnly` and `SameSite=Lax`; serve over HTTPS and set `COOKIE_SECURE=true` to add the `Secure` flag
 - Login credentials and the legacy API token are compared in constant time
 - RBAC mode stores PBKDF2 password hashes and SHA-256 token hashes only; permissions are default-deny and enforced before files are opened, including symlink targets
 - Remote agents accept only a bearer token, expose read-only endpoints, and support per-request `scope` prefixes so central RBAC restrictions hold inside each agent's log root
