@@ -323,3 +323,59 @@ func TestUserKeys(t *testing.T) {
 		t.Errorf("RBAC: %d keys for 1 user", len(keys))
 	}
 }
+
+func TestHangingAgentEndsTail(t *testing.T) {
+	old := tailHeartbeat
+	t.Cleanup(func() { tailHeartbeat = old })
+	tailHeartbeat = 50 * time.Millisecond
+	reset(t)
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data: last words\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(agent.Close)
+	remoteSourceOrder = []string{"web"}
+	remoteSources["web"] = &remoteSource{id: "web", apiBase: agent.URL, token: "x", streamClient: http.DefaultClient}
+	start := time.Now()
+	for range openTail(t, "/tail-stream/web:/a.log", "") {
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("stream stayed open for %s", d)
+	}
+}
+
+// Skipping many files without dates must not keep the slot either.
+func TestSkippedFilesTakeTurns(t *testing.T) {
+	defer func(d time.Duration) { searchTurn = d }(searchTurn)
+	searchTurn = 0
+	reset(t)
+	for i := range 2000 {
+		writeLog(t, fmt.Sprintf("team-a/%d.log", i), "no date\n")
+	}
+	for range cap(searchSlots.slots) - 1 {
+		searchSlots.slots <- struct{}{}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		searchLogs(context.Background(), "team-a", SearchOptions{Query: "x", From: "-1h"})
+	}()
+	for len(searchSlots.slots) < cap(searchSlots.slots) {
+		time.Sleep(10 * time.Microsecond) // until the search has started
+	}
+	if err := searchSlots.take(context.Background(), "other"); err != nil {
+		t.Fatal(err)
+	}
+	// We hold the last slot now, so the search can only be done if it never gave it up.
+	select {
+	case <-done:
+		t.Error("the search finished before anybody else got a turn")
+	case <-time.After(200 * time.Millisecond):
+	}
+	searchSlots.release("other")
+	<-done
+	for range cap(searchSlots.slots) - 1 {
+		<-searchSlots.slots
+	}
+}
