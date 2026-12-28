@@ -443,6 +443,14 @@ func remoteStatusError(source string, resp *http.Response) error {
 	}
 }
 
+// tookTooLong reports a timeout after connecting: the server is there, but the
+// work wasn't done in time.
+func tookTooLong(err error) bool {
+	var ne net.Error
+	var op *net.OpError
+	return errors.As(err, &ne) && ne.Timeout() && !(errors.As(err, &op) && op.Op == "dial")
+}
+
 func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out any) error {
 	src, err := remoteSourceOrErr(source)
 	if err != nil {
@@ -459,10 +467,8 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 	req.Header.Set("Authorization", "Bearer "+src.token)
 	resp, err := src.client.Do(req)
 	if err != nil {
-		var ne net.Error
-		var op *net.OpError
-		if errors.As(err, &ne) && ne.Timeout() && !(errors.As(err, &op) && op.Op == "dial") {
-			return errRemoteTimeout // connected, but the work wasn't done in time
+		if tookTooLong(err) {
+			return errRemoteTimeout
 		}
 		return fmt.Errorf("%w: %s", errRemoteUnavailable, source)
 	}
@@ -471,6 +477,9 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 		return remoteStatusError(source, resp)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out); err != nil {
+		if tookTooLong(err) {
+			return errRemoteTimeout
+		}
 		return fmt.Errorf("%w: %s returned an invalid response", errRemoteUnavailable, source)
 	}
 	return nil

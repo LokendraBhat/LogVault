@@ -159,13 +159,21 @@ func detectFormat(sample []byte) (tsParser, error) {
 	}
 	// Where entries start at the left edge, a date on an indented line is part of
 	// a message. Files with indented entries (such as formatted JSON) keep them.
-	flush := 0
+	// Only the first date after each unindented line is counted as an entry.
+	entries, flush, seen := 0, 0, false
 	for _, l := range lines {
-		if _, ok := best(l); ok && !indented(l) {
-			flush++
+		if !indented(l) {
+			seen = false
+		}
+		if _, ok := best(l); ok && !seen {
+			seen = true
+			entries++
+			if !indented(l) {
+				flush++
+			}
 		}
 	}
-	if flush*4 < bestN {
+	if flush*2 <= entries {
 		return best, nil
 	}
 	return func(line []byte) (time.Time, bool) {

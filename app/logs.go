@@ -50,6 +50,7 @@ var (
 	errNotFound = errors.New("path not found")
 	errNoPerm   = errors.New("the server has no file permission to read this path")
 	errIsDir    = errors.New("path is a directory, not a file")
+	errNotFile  = errors.New("path is not a regular file")
 )
 
 const tsLayout = "2006-01-02T15:04:05Z07:00"
@@ -106,6 +107,12 @@ func relLogPath(abs string) string {
 // openChecked opens rel, a path that access was already checked for. It refuses
 // if a symlink was swapped in since then, which could lead to another folder.
 func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
+	// Opening a named pipe would wait until something writes to it.
+	if st, err := root.Stat(rel); err != nil {
+		return nil, nil, mapRootErr(err)
+	} else if !st.Mode().IsRegular() && !st.IsDir() {
+		return nil, nil, errNotFile
+	}
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, nil, mapRootErr(err)
@@ -1125,8 +1132,8 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 			return fs.SkipAll
 		}
 		abs := filepath.Join(logsDir, filepath.FromSlash(canon))
-		// A symlink to a folder and a file deleted meanwhile are no problem.
-		if err := scanFile(abs, false); err != nil && !errors.Is(err, errIsDir) && !errors.Is(err, errNotFound) {
+		// Symlinks to folders, pipes and files deleted meanwhile are no problem.
+		if err := scanFile(abs, false); err != nil && !errors.Is(err, errIsDir) && !errors.Is(err, errNotFile) && !errors.Is(err, errNotFound) {
 			res.FilesUnreadable++
 		}
 		return nil

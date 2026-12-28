@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -157,6 +158,20 @@ func TestRBACLogin(t *testing.T) {
 		w := httptest.NewRecorder()
 		loginPostHandler(w, r)
 		wantCode(t, pass, w, want)
+	}
+	// Giving up while waiting for a slot is not a failed attempt.
+	for range cap(passwordSlots) {
+		passwordSlots <- struct{}{}
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	loginAttempts = map[loginKey]*loginAttempt{}
+	loginPostHandler(httptest.NewRecorder(), httptest.NewRequestWithContext(gone, "POST", "/login", nil))
+	if len(loginAttempts) != 0 {
+		t.Error("an abandoned login was counted")
+	}
+	for range cap(passwordSlots) {
+		<-passwordSlots
 	}
 	if len(passwordSlots) != 0 {
 		t.Error("password slot not given back")
@@ -745,7 +760,8 @@ func TestIndentedDatesBelongToEntry(t *testing.T) {
 	reset(t)
 	writeLog(t, "w.log", "2026-01-02 06:00:00 ERROR token\n  expires 2030-01-01 00:00:00\n  at main.go:1\n2026-01-02 08:00:00 later\n")
 	writeLog(t, "json.log", "{\n  \"time\": \"2026-01-02 06:00:00\"\n}\n{\n  \"time\": \"2026-01-02 08:00:00\"\n}\n")
-	for name, want := range map[string]int{"w.log": 3, "json.log": 3} {
+	writeLog(t, "banner.log", "started 2026-01-02 04:00:00\n{\n  \"time\": \"2026-01-02 06:00:00\"\n}\n{\n  \"time\": \"2026-01-02 08:00:00\"\n}\n")
+	for name, want := range map[string]int{"w.log": 3, "json.log": 3, "banner.log": 3} {
 		res, err := readLog(context.Background(), name, ReadOptions{From: "2026-01-02 05:00", To: "2026-01-02 07:00"})
 		if err != nil || len(res.Lines) != want || !strings.Contains(res.FileLast, "08:00:00") {
 			t.Errorf("%s: %+v %v, want %d lines", name, res, err, want)
@@ -817,11 +833,56 @@ func TestRemoteTimeout(t *testing.T) {
 	stop := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
 	defer srv.Close()
-	defer close(stop)
 	remoteSourceOrder = []string{"web"}
 	remoteSources["web"] = &remoteSource{id: "web", apiBase: srv.URL, token: "x", client: &http.Client{Timeout: 50 * time.Millisecond}}
 	wantCode(t, "slow agent", do("/api/search?q=x&path=web:/", "", ""), 504)
 	wantCode(t, "slow agent, merged", do("/api/search?q=x&path=web:/", loginAs(t, "web:/a", "web:/b"), ""), 504)
+
+	half := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "{")
+		w.(http.Flusher).Flush()
+		<-stop
+	}))
+	defer half.Close()
+	defer close(stop) // first, so both servers can close
+	remoteSources["web"].apiBase = half.URL
+	wantCode(t, "slow in the middle of the reply", do("/api/search?q=x&path=web:/", loginAs(t, "web:*"), ""), 504)
+}
+
+func TestNamedPipeDoesNotBlock(t *testing.T) {
+	reset(t)
+	if out, err := exec.Command("mkfifo", filepath.Join(logsDir, "team-a/pipe")).CombinedOutput(); err != nil {
+		t.Skipf("mkfifo: %v %s", err, out)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := searchLogs(context.Background(), "team-a", SearchOptions{Query: "LINE"}); err != nil || len(res.Matches) != 1 || res.FilesUnreadable != 0 {
+			t.Errorf("search: %+v %v", res, err)
+		}
+		if _, err := listLogs(context.Background(), "team-a", true, true); err != nil {
+			t.Error(err)
+		}
+		for _, page := range []string{"/view/", "/download/", "/tail-stream/"} {
+			if w := do(page+"team-a/pipe", "", ""); w.Code == 200 {
+				t.Errorf("%s opened a pipe", page)
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stuck on a named pipe")
+	}
+}
+
+func TestMCPTextIsNotEscaped(t *testing.T) {
+	reset(t)
+	writeLog(t, "x.log", "<a href=\"x\">&</a>\n")
+	out, rerr := mcpCallTool(context.Background(), "read_log", json.RawMessage(`{"path":"x.log"}`))
+	if s := fmt.Sprint(out); rerr != nil || strings.Contains(s, `\u003c`) {
+		t.Errorf("%s %v", s, rerr)
+	}
 }
 
 func TestRotatedTailClosesFile(t *testing.T) {
