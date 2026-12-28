@@ -437,6 +437,7 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
         for (let i = 0; i < lines.length; i++) appendLine(lines[i]);
       };
       es.addEventListener('ready', (e) => { lastId = e.lastEventId; });
+      es.addEventListener('expired', () => { es.close(); location.reload(); });
       es.addEventListener('rotated', (e) => {
         lastId = e.lastEventId;
         appendLine('──── log file ' + e.data + ' — following new content ────');

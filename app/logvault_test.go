@@ -168,15 +168,19 @@ func TestLockSurvivesFlood(t *testing.T) {
 	reset(t)
 	now := time.Now()
 	r := loginReq("203.0.113.9:1000", "")
-	key := loginKeyFor(r, "admin")
-	for range maxLoginAttempts {
-		beginLogin(key, now)
+	const locked = 500
+	for i := range locked {
+		for range maxLoginAttempts {
+			beginLogin(loginKeyFor(r, fmt.Sprint("locked", i)), now)
+		}
 	}
 	for i := range maxTrackedLogins + 100 {
 		beginLogin(loginKeyFor(r, fmt.Sprint("junk", i)), now)
 	}
-	if beginLogin(key, now) {
-		t.Error("flooding with junk usernames removed an active lock")
+	for i := range locked {
+		if beginLogin(loginKeyFor(r, fmt.Sprint("locked", i)), now) {
+			t.Fatal("flooding with junk usernames removed an active lock")
+		}
 	}
 	if len(loginAttempts) > maxTrackedLogins {
 		t.Errorf("tracked logins grew to %d", len(loginAttempts))
@@ -289,14 +293,25 @@ func TestTailRotation(t *testing.T) {
 		t.Fatal("no backlog")
 	}
 	os.Remove(app)
-	os.Symlink("../team-b/secret.log", app)
-	if sawLine(lines, "B-SECRET", 1500*time.Millisecond) {
-		t.Fatal("tail followed a symlink out of the granted folder")
-	}
-	os.Remove(app)
 	writeLog(t, "team-a/app.log", "NEW-FILE\n")
 	if !sawLine(lines, "NEW-FILE", 5*time.Second) {
 		t.Error("tail did not follow a normal rotation")
+	}
+	os.Remove(app)
+	os.Symlink("../team-b/secret.log", app)
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				return // stream ended: reconnecting checks access again
+			}
+			if strings.Contains(l, "B-SECRET") {
+				t.Fatal("tail followed a symlink out of the granted folder")
+			}
+		case <-timeout:
+			t.Fatal("tail still open on a path that became a symlink")
+		}
 	}
 }
 
@@ -399,7 +414,11 @@ func startAgent(t *testing.T) {
 func TestRemoteAgent(t *testing.T) {
 	reset(t)
 	startAgent(t)
-	s := loginAs(t, "web:/nginx", "web:/nginx/sub", "web:/gone", "bad:*", "down:*")
+	remoteSourceOrder = append(remoteSourceOrder, "hidden")
+	remoteSources["hidden"] = remoteSources["web"]
+	writeLog(t, "single/one.log", "R-ONE\n")
+	os.Symlink("db", filepath.Join(logsDir, "cur"))
+	s := loginAs(t, "web:/nginx", "web:/nginx/sub", "web:/gone", "web:/cur", "web:/single/one.log", "bad:*", "down:*")
 
 	wantCode(t, "granted", do("/api/read?path=web:/nginx/app.log", s, ""), 200)
 	for _, path := range []string{"web:/nginx2/app.log", "web:/db/secret.log", "web:/nginx/../db/secret.log", "web:/nginx/link.log"} {
@@ -422,6 +441,12 @@ func TestRemoteAgent(t *testing.T) {
 	if n := strings.Count(list.Body.String(), "nginx/sub/app.log"); n != 1 {
 		t.Errorf("nginx/sub/app.log listed %d times", n)
 	}
+	if b := list.Body.String(); !strings.Contains(b, `"web:/single/one.log"`) || strings.Contains(b, "db/secret.log") {
+		t.Errorf("recursive list: %s", b)
+	}
+	// None of these files has timestamps: a time search fails only as a whole.
+	wantCode(t, "invalid regex", do("/api/search?q=(&regex=true&path=web:/", s, ""), 400)
+	wantCode(t, "file without timestamps", do("/api/search?q=R-&from=06:00&path=web:/", s, ""), 200)
 	search := do("/api/search?q=R-&path=web:/", s, "")
 	wantCode(t, "search", search, 200)
 	if b := search.Body.String(); !strings.Contains(b, "R-NGINX") || !strings.Contains(b, "R-SUB") || strings.Contains(b, "R-NGINX2") || strings.Contains(b, "R-DB") {
@@ -429,7 +454,7 @@ func TestRemoteAgent(t *testing.T) {
 	}
 
 	// A user without local grants still finds the remote sources, and only those.
-	if b := do("/api/files", s, "").Body.String(); !strings.Contains(b, `"web:/"`) || strings.Contains(b, "team-") {
+	if b := do("/api/files", s, "").Body.String(); !strings.Contains(b, `"web:/"`) || strings.Contains(b, "team-") || strings.Contains(b, "hidden") {
 		t.Errorf("top-level list: %s", b)
 	}
 }
@@ -470,6 +495,40 @@ func TestSearchStopsWhenCancelled(t *testing.T) {
 			t.Errorf("search of %q ran after cancel: %+v", path, res)
 		}
 	}
+	// A scan that is already running must stop too.
+	ctx, cancel = context.WithCancel(context.Background())
+	lf, err := openLog(ctx, filepath.Join(logsDir, "team-a/app.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	r, _ := lf.reader(0)
+	cancel()
+	if _, err := r.ReadByte(); err != context.Canceled {
+		t.Errorf("read after cancel: %v", err)
+	}
+}
+
+func TestSymlinkedFileCountsOnce(t *testing.T) {
+	reset(t)
+	os.Symlink("app.log", filepath.Join(logsDir, "team-a/current.log"))
+	for _, u := range []string{"/api/files?recursive=true", "/api/search?q=A-LINE"} {
+		if n := strings.Count(do(u, "", "").Body.String(), `"path":"team-a/app.log"`); n != 1 {
+			t.Errorf("%s: file reported %d times", u, n)
+		}
+	}
+}
+
+func TestSecureCookie(t *testing.T) {
+	defer func() { cookieSecure = false }()
+	for _, on := range []bool{false, true} {
+		cookieSecure = on
+		w := httptest.NewRecorder()
+		setSessionCookie(w, "x", 60)
+		if c := w.Result().Cookies()[0]; c.Secure != on || !c.HttpOnly {
+			t.Errorf("COOKIE_SECURE=%v gave %+v", on, c)
+		}
+	}
 }
 
 func TestDownloadResumes(t *testing.T) {
@@ -478,7 +537,7 @@ func TestDownloadResumes(t *testing.T) {
 	r.Header.Set("Range", "bytes=2-")
 	w := httptest.NewRecorder()
 	testMux().ServeHTTP(w, r)
-	if w.Code != http.StatusPartialContent || w.Body.String() != "LINE\n" {
+	if w.Code != http.StatusPartialContent || w.Body.String() != "LINE\n" || w.Header().Get("Cache-Control") != "no-cache" {
 		t.Errorf("got %d %q", w.Code, w.Body.String())
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -206,11 +207,19 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 		merged := &ListResult{Path: rel, Entries: []APIEntry{}}
 		for _, p := range prefixes {
 			res, err := remoteList(ctx, source, p, true, withTimes, p)
-			if errors.Is(err, errNotFound) {
-				continue // a granted folder that doesn't exist must not hide the others
+			if unusableGrant(err) {
+				continue
 			}
 			if err != nil {
-				return nil, err
+				// A grant can also name a single file.
+				st, serr := remoteStat(ctx, source, p, p)
+				if serr != nil || st.IsDir {
+					return nil, err
+				}
+				res = &ListResult{Entries: []APIEntry{{
+					Path: p, Name: path.Base(p), Type: "file", Size: st.Size,
+					Modified: st.Modified, Compressed: strings.HasSuffix(p, ".gz"),
+				}}}
 			}
 			merged.Entries = append(merged.Entries, res.Entries...)
 			if len(merged.Entries) >= maxListEntries {
@@ -276,6 +285,12 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 	return res, nil
 }
 
+// unusableGrant reports a granted remote folder that is missing or a symlink.
+// It must not hide results from the user's other folders.
+func unusableGrant(err error) bool {
+	return errors.Is(err, errNotFound) || errors.Is(err, errOutside)
+}
+
 func remoteExactScope(ctx context.Context, source, rel string) (clean, scope string, err error) {
 	clean, err = cleanRelPath(rel)
 	if err != nil {
@@ -332,7 +347,8 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 	}
 	desired := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	merged := &SearchResult{Query: opt.Query, Path: cleanRel, Matches: []SearchMatch{}}
-	seen := map[string]bool{}
+	var failed error
+	searched := false
 	for _, p := range prefixes {
 		remaining := desired - len(merged.Matches)
 		if remaining <= 0 {
@@ -342,21 +358,24 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 		o := opt
 		o.Limit = remaining
 		res, err := remoteSearch(ctx, source, p, o, p)
-		if errors.Is(err, errNotFound) {
+		if unusableGrant(err) {
 			continue
 		}
-		if err != nil {
+		if errors.Is(err, errRemoteUnavailable) {
 			return nil, err
 		}
+		if err != nil {
+			// For example a granted file without timestamps in a time search.
+			// Only fail if no other folder could be searched either.
+			failed = err
+			merged.FilesSkipped++
+			continue
+		}
+		searched = true
 		merged.FilesScanned += res.FilesScanned
 		merged.FilesSkipped += res.FilesSkipped
 		merged.Truncated = merged.Truncated || res.Truncated
 		for _, m := range res.Matches {
-			key := m.Path + "\x00" + strconv.Itoa(m.Line)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
 			if len(merged.Matches) >= desired {
 				merged.Truncated = true
 				break
@@ -367,6 +386,9 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 			merged.Truncated = true
 			break
 		}
+	}
+	if failed != nil && !searched {
+		return nil, failed
 	}
 	qualifySearchResult(source, merged)
 	return merged, nil
@@ -593,6 +615,8 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope 
 	for {
 		n, err := resp.Body.Read(buf) // the agent's heartbeat wakes idle streams
 		if !allowed() {
+			io.WriteString(w, tailExpired)
+			flusher.Flush()
 			return
 		}
 		if n > 0 {
