@@ -412,7 +412,7 @@ func TestGrants(t *testing.T) {
 	s := loginAs(t, "local:/my app", "local:/typo", "local:/current")
 	wantCode(t, "folder with a space", do("/api/read?path=my%20app/app.log", s, ""), 200)
 	w := strings.Join(localGrantWarnings(), "\n")
-	if !strings.Contains(w, `"typo" was not found`) || !strings.Contains(w, `grant its target "team-a"`) || strings.Contains(w, "my app") {
+	if !strings.Contains(w, `"typo": path not found`) || !strings.Contains(w, `grant its target "team-a"`) || strings.Contains(w, "my app") {
 		t.Errorf("warnings: %s", w)
 	}
 	for _, g := range []string{"nope:/x", "local:/a/../b", "local:x", "local:/", "local:/a/"} {
@@ -570,6 +570,44 @@ func TestSearchWaitsForSlot(t *testing.T) {
 	}
 }
 
+func TestSmallSearchPassesBigOnes(t *testing.T) {
+	defer func(d time.Duration) { searchTurn = d }(searchTurn)
+	searchTurn = 10 * time.Millisecond
+	reset(t)
+	writeLog(t, "team-b/big.log", strings.Repeat(strings.Repeat("abcdefghi ", 20)+"\n", 500000))
+	ctx, cancel := context.WithCancel(context.Background())
+	bigDone := make(chan struct{}, cap(searchSlots))
+	for range cap(searchSlots) {
+		go func() {
+			searchLogs(ctx, "team-b", SearchOptions{Query: "zzz"})
+			bigDone <- struct{}{}
+		}()
+	}
+	for len(searchSlots) < cap(searchSlots) {
+		time.Sleep(time.Millisecond)
+	}
+	if res, err := searchLogs(context.Background(), "team-a", SearchOptions{Query: "LINE"}); err != nil || len(res.Matches) != 1 {
+		t.Errorf("small search: %+v %v", res, err)
+	}
+	if len(bigDone) > 0 {
+		t.Error("the small search had to wait for a big one to finish")
+	}
+	cancel()
+	for range cap(searchSlots) {
+		<-bigDone
+	}
+	if len(searchSlots) != 0 {
+		t.Errorf("%d slots still taken", len(searchSlots))
+	}
+}
+
+func TestMissingAccessMeansDenied(t *testing.T) {
+	reset(t)
+	if _, _, err := resolveLocalAuthorized("team-b/secret.log", nil, true); err != errOutside {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestUnreadableFolder(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read everything")
@@ -586,7 +624,11 @@ func TestUnreadableFolder(t *testing.T) {
 			t.Errorf("%s: unclear message: %s", u, w.Body.String())
 		}
 	}
-	s := loginAs(t, "local:/team-a")
+	s := loginAs(t, "local:/team-a", "local:/locked/app")
+	if w := strings.Join(localGrantWarnings(), "\n"); !strings.Contains(w, "no file permission") {
+		t.Errorf("warning gives the wrong reason: %s", w)
+	}
+	s = loginAs(t, "local:/team-a")
 	if b := do("/browse/locked", s, "").Body.String(); strings.Contains(b, "file permission") {
 		t.Error("a user without a grant learns about the folder")
 	}
@@ -620,7 +662,7 @@ func TestDownloadResumes(t *testing.T) {
 	r.Header.Set("Range", "bytes=2-")
 	w := httptest.NewRecorder()
 	testMux().ServeHTTP(w, r)
-	if w.Code != http.StatusPartialContent || w.Body.String() != "LINE\n" || w.Header().Get("Cache-Control") != "no-cache" {
+	if w.Code != http.StatusPartialContent || w.Body.String() != "LINE\n" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("got %d %q", w.Code, w.Body.String())
 	}
 }

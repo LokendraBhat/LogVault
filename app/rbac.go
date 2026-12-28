@@ -425,7 +425,7 @@ func localGrantWarnings() []string {
 			canon, _, err := resolveLocalAuthorized(g, allowAllAccess, false)
 			switch {
 			case err != nil:
-				out = append(out, fmt.Sprintf("user %q: granted folder %q was not found", u.name, g))
+				out = append(out, fmt.Sprintf("user %q: granted folder %q: %v", u.name, g, err))
 			case canon != g:
 				out = append(out, fmt.Sprintf("user %q: granted folder %q is a symlink; grant its target %q instead", u.name, g, canon))
 			}
