@@ -94,6 +94,30 @@ func relLogPath(abs string) string {
 	return rel
 }
 
+// openChecked opens rel, a path that access was already checked for. It refuses
+// if a symlink was swapped in since then, which could lead to another folder.
+func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, mapRootErr(err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, mapRootErr(err)
+	}
+	canon, err := canonicalLocalRel(root, rel)
+	if err != nil || relRoot(canon) != rel {
+		f.Close()
+		return nil, nil, errOutside
+	}
+	if cur, err := root.Lstat(rel); err != nil || !os.SameFile(fi, cur) {
+		f.Close()
+		return nil, nil, errNotFound // replaced while opening
+	}
+	return f, fi, nil
+}
+
 // openLogHandle opens a file inside logsDir through os.Root.
 func openLogHandle(fp string) (*os.File, fs.FileInfo, error) {
 	rel, err := relFromAbs(fp)
@@ -105,16 +129,7 @@ func openLogHandle(fp string) (*os.File, fs.FileInfo, error) {
 		return nil, nil, err
 	}
 	defer root.Close()
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, nil, mapRootErr(err)
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, nil, mapRootErr(err)
-	}
-	return f, fi, nil
+	return openChecked(root, rel)
 }
 
 // statLogHandle stats a path inside logsDir through os.Root.

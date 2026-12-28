@@ -236,7 +236,7 @@ Listing the top level (empty `path`) also shows remote sources such as `web-01:`
 
 | Auth setup | API / MCP access |
 | --- | --- |
-| `API_TOKEN` set | Bearer token (or logged-in session) required |
+| `API_TOKEN` set | Bearer token (or logged-in session) required. Without a login, the web UI itself stays open |
 | No `API_TOKEN`, login enabled | Logged-in browser session only |
 | No `API_TOKEN`, no login | Open — same as the UI |
 

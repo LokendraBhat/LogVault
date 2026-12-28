@@ -183,6 +183,21 @@ func TestLockSurvivesFlood(t *testing.T) {
 	}
 }
 
+func TestFullLockTableStillAllowsLogin(t *testing.T) {
+	reset(t)
+	now := time.Now()
+	flood := loginReq("203.0.113.9:1000", "")
+	for i := range maxTrackedLogins {
+		key := loginKeyFor(flood, fmt.Sprint("u", i))
+		for range maxLoginAttempts {
+			beginLogin(key, now)
+		}
+	}
+	if !beginLogin(loginKeyFor(loginReq("198.51.100.7:1", ""), "admin"), now) {
+		t.Error("a flood from one address blocked a login from another")
+	}
+}
+
 func TestClientAddr(t *testing.T) {
 	reset(t)
 	if got := clientAddr(loginReq("10.0.0.1:5", "1.2.3.4")); got != "10.0.0.1" {
@@ -194,6 +209,9 @@ func TestClientAddr(t *testing.T) {
 	trustProxy = true
 	if got := clientAddr(loginReq("10.0.0.1:5", "6.6.6.6, 1.2.3.4")); got != "1.2.3.4" {
 		t.Errorf("client-supplied entry used: %s", got)
+	}
+	if got := clientAddr(loginReq("10.0.0.1:5", "1.2.3.4:40001")); got != "1.2.3.4" {
+		t.Errorf("port kept: %s", got)
 	}
 }
 
@@ -279,6 +297,43 @@ func TestTailRotation(t *testing.T) {
 	writeLog(t, "team-a/app.log", "NEW-FILE\n")
 	if !sawLine(lines, "NEW-FILE", 5*time.Second) {
 		t.Error("tail did not follow a normal rotation")
+	}
+}
+
+// A user who can write to their own log folder swaps a file and a symlink while
+// downloading it. The check and the open must agree on the file.
+func TestSymlinkSwapRace(t *testing.T) {
+	reset(t)
+	s := loginAs(t, "local:/team-a")
+	target, tmp := filepath.Join(logsDir, "team-a/x.log"), filepath.Join(logsDir, "team-a/tmp")
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			os.Symlink("../team-b/secret.log", tmp)
+			os.Rename(tmp, target)
+			os.WriteFile(tmp, []byte("ok\n"), 0644)
+			os.Rename(tmp, target)
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	served := 0
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+		b := do("/download/team-a/x.log", s, "").Body.String()
+		if strings.Contains(b, "B-SECRET") {
+			t.Fatal("download followed a symlink swapped in after the access check")
+		}
+		if b == "ok\n" {
+			served++
+		}
+	}
+	if served == 0 {
+		t.Error("the race never served the real file; the test proves nothing")
 	}
 }
 

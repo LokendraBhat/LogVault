@@ -78,7 +78,11 @@ func clientAddr(r *http.Request) string {
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
-		return host
+		ap, err := netip.ParseAddrPort(host) // some proxies send ip:port
+		if err != nil {
+			return host
+		}
+		ip = ap.Addr()
 	}
 	ip = ip.Unmap().WithZone("")
 	if ip.Is6() {
@@ -122,7 +126,12 @@ func beginLogin(key loginKey, now time.Time) bool {
 				}
 			}
 			if len(loginAttempts) >= maxTrackedLogins {
-				return false // only active locks left: refuse rather than drop one
+				// Only active locks left. Drop a random one: refusing instead
+				// would let a flood block everybody's login.
+				for k := range loginAttempts {
+					delete(loginAttempts, k)
+					break
+				}
 			}
 		}
 		st = &loginAttempt{}
