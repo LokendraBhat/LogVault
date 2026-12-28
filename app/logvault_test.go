@@ -404,6 +404,67 @@ func TestAgentAuth(t *testing.T) {
 	}
 }
 
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+func TestSearchStopsWhenCancelled(t *testing.T) {
+	reset(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, path := range []string{"", "team-a/app.log"} {
+		if res, err := searchLogs(ctx, path, SearchOptions{Query: "LINE"}); err == nil {
+			t.Errorf("search of %q ran after cancel: %+v", path, res)
+		}
+	}
+}
+
+func TestDownloadResumes(t *testing.T) {
+	reset(t)
+	r := httptest.NewRequest("GET", "/download/team-a/app.log", nil)
+	r.Header.Set("Range", "bytes=2-")
+	w := httptest.NewRecorder()
+	testMux().ServeHTTP(w, r)
+	if w.Code != http.StatusPartialContent || w.Body.String() != "LINE\n" {
+		t.Errorf("got %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestTimeWindow(t *testing.T) {
+	reset(t)
+	writeLog(t, "iso.log", "2026-01-02 05:59:59 early\n2026-01-02 06:00:00 first\n  stack trace\n2026-01-02 07:00:00 late\n")
+	writeLog(t, "clf.log", "- [02/Jan/2026:06:00:00 +0000] first\n- [02/Jan/2026:07:00:00 +0000] late\n")
+	res, err := readLog(context.Background(), "iso.log", ReadOptions{From: "2026-01-02 06:00", To: "2026-01-02 07:00"})
+	if err != nil || len(res.Lines) != 2 || !strings.Contains(res.Lines[0].Text, "first") || !strings.Contains(res.Lines[1].Text, "stack trace") {
+		t.Errorf("iso window: %+v %v", res, err)
+	}
+	res, err = readLog(context.Background(), "clf.log", ReadOptions{From: "2026-01-02T06:30:00Z"})
+	if err != nil || len(res.Lines) != 1 || !strings.Contains(res.Lines[0].Text, "late") {
+		t.Errorf("clf window: %+v %v", res, err)
+	}
+}
+
+func TestParseTimeArg(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 30, 0, 0, time.Local)
+	for in, want := range map[string]time.Time{
+		"":                     {},
+		"06:00":                time.Date(2026, 3, 1, 6, 0, 0, 0, time.Local),
+		"yesterday":            time.Date(2026, 2, 28, 0, 0, 0, 0, time.Local),
+		"-2h":                  now.Add(-2 * time.Hour),
+		"30m ago":              now.Add(-30 * time.Minute),
+		"2026-01-02 06:00":     time.Date(2026, 1, 2, 6, 0, 0, 0, time.Local),
+		"2026-01-02T06:00:00Z": time.Date(2026, 1, 2, 6, 0, 0, 0, time.UTC),
+	} {
+		if got, err := parseTimeArg(in, now); err != nil || !got.Equal(want) {
+			t.Errorf("%q: got %v %v, want %v", in, got, err, want)
+		}
+	}
+	if _, err := parseTimeArg("soon", now); err == nil {
+		t.Error("nonsense accepted")
+	}
+	if _, err := parseTimeRange("07:00", "06:00", now); err == nil {
+		t.Error("reversed range accepted")
+	}
+}
+
 // ── Page links ───────────────────────────────────────────────────────────────
 
 var hrefRe = regexp.MustCompile(`href="(/(?:browse|view|tail|download)/[^"]*)"`)
