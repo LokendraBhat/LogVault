@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -225,6 +226,7 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 				}}}
 			}
 			merged.Entries = append(merged.Entries, res.Entries...)
+			merged.Note = cmp.Or(merged.Note, res.Note)
 			if len(merged.Entries) >= maxListEntries {
 				merged.Truncated = true
 				merged.Entries = merged.Entries[:maxListEntries]
@@ -273,7 +275,11 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 		}
 		e := APIEntry{Path: childPath, Name: child, Type: "dir"}
 		if scope, exact := exactGrant[childPath]; exact {
-			if st, err := remoteStat(ctx, source, childPath, scope); err == nil {
+			st, err := remoteStat(ctx, source, childPath, scope)
+			if errors.Is(err, errRemoteUnavailable) || errors.Is(err, errRemoteTimeout) {
+				return nil, err
+			}
+			if err == nil {
 				e.Modified = st.Modified
 				if !st.IsDir {
 					e.Type = "file"
@@ -378,6 +384,7 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 			continue
 		}
 		searched = true
+		merged.Range = cmp.Or(merged.Range, res.Range)
 		merged.FilesScanned += res.FilesScanned
 		merged.FilesSkipped += res.FilesSkipped
 		merged.FilesUnreadable += res.FilesUnreadable

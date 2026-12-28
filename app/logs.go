@@ -6,12 +6,14 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"runtime"
 	"strconv"
 	"strings"
@@ -37,8 +39,10 @@ const (
 	maxListEntries    = 5000      // entries returned by a recursive list
 	maxTimeSpanFiles  = 500       // files given first/last times in a listing
 	lineCountLimit    = 256 << 20 // after a seek, line numbers are counted up to here
+	maxQueryBytes     = 1000
+	maxRegexSize      = 5000      // steps of a compiled regex; normal ones have under 200
 	maxLateLines      = 1000      // entries after the time range in a row that end a scan
-	maxProbeTimes     = 5         // timestamps compared per binary-search probe
+	maxProbeTimes     = 1000      // timestamps compared per binary-search probe
 	maxResultBytes    = 512 << 10 // log text returned per read or search
 	timeDetectBytes   = 64 << 10  // sample used to detect a file's timestamp format
 	timeProbeBytes    = 256 << 10 // window read per binary-search probe
@@ -360,7 +364,7 @@ func (lf *logFile) countLines(upto int64) int {
 
 // firstTimeAfter finds the first timestamped line starting after byte pos
 // (or at 0) within one probe window. Returns its offset and the latest of the
-// next few timestamps, so one old date inside a message can't mislead the search.
+// next timestamps, so a table with old dates in a message can't mislead the search.
 func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.Time, int64, bool) {
 	k, _ := lf.f.ReadAt(buf, pos)
 	data := buf[:k]
@@ -566,6 +570,7 @@ type ListResult struct {
 	Path      string     `json:"path"`
 	Entries   []APIEntry `json:"entries"`
 	Truncated bool       `json:"truncated,omitempty"`
+	Note      string     `json:"note,omitempty"`
 }
 
 // listLocalLogs lists a directory. With recursive=true it walks the whole subtree
@@ -604,7 +609,9 @@ func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, a
 		} else {
 			e.Size = info.Size()
 			e.Compressed = strings.HasSuffix(info.Name(), ".gz")
-			if withTimes && timed < maxTimeSpanFiles {
+			if withTimes && timed == maxTimeSpanFiles {
+				res.Note = "first_time/last_time are only given for the first " + strconv.Itoa(maxTimeSpanFiles) + " files; list a smaller folder for the rest"
+			} else if withTimes {
 				timed++
 				if lf, err := openLog(ctx, abs); err == nil {
 					if parse, err := lf.detectFormat(); err == nil {
@@ -939,6 +946,41 @@ func (s *searchSlot) yield(ctx context.Context) error {
 	return s.take(ctx)
 }
 
+// matcher returns the line test for a search. Short patterns such as
+// "(a?){1000}" repeated can expand to gigabytes, so size is limited twice.
+func matcher(opt SearchOptions) (func([]byte) bool, error) {
+	if len(opt.Query) > maxQueryBytes {
+		return nil, fmt.Errorf("query is too long (at most %d bytes)", maxQueryBytes)
+	}
+	if !opt.Regex && opt.CaseSensitive {
+		q := []byte(opt.Query)
+		return func(s []byte) bool { return bytes.Contains(s, q) }, nil
+	}
+	pat := opt.Query
+	if !opt.Regex {
+		pat = regexp.QuoteMeta(pat)
+	}
+	if !opt.CaseSensitive {
+		pat = "(?i)" + pat
+	}
+	tree, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return nil, errors.New("invalid query: " + err.Error())
+	}
+	prog, err := syntax.Compile(tree.Simplify())
+	if err != nil {
+		return nil, errors.New("invalid query: " + err.Error())
+	}
+	if len(prog.Inst) > maxRegexSize {
+		return nil, errors.New("regex is too complex; use fewer or smaller {n,m} repeats")
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, errors.New("invalid query: " + err.Error())
+	}
+	return re.Match, nil
+}
+
 // searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
 func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
@@ -963,24 +1005,6 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		return nil, errOutside
 	}
 
-	var match func([]byte) bool
-	if opt.Regex {
-		pat := opt.Query
-		if !opt.CaseSensitive {
-			pat = "(?i)" + pat
-		}
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return nil, errors.New("invalid regex: " + err.Error())
-		}
-		match = re.Match
-	} else if opt.CaseSensitive {
-		q := []byte(opt.Query)
-		match = func(s []byte) bool { return bytes.Contains(s, q) }
-	} else {
-		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(opt.Query))
-		match = re.Match
-	}
 	if opt.FileGlob != "" {
 		if _, err := filepath.Match(opt.FileGlob, ""); err != nil {
 			return nil, errors.New("invalid file_glob: " + err.Error())
@@ -999,6 +1023,11 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 		return nil, err
 	}
 	defer slot.release()
+	// Compiled while holding a slot: a big pattern takes a lot of memory.
+	match, err := matcher(opt)
+	if err != nil {
+		return nil, err
+	}
 
 	res := &SearchResult{Query: opt.Query, Path: canonRoot, Matches: []SearchMatch{}}
 	if tr.active() {
@@ -1052,11 +1081,20 @@ func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access 
 				}
 			}
 			pending = kept
+			if res.Truncated {
+				if len(pending) == 0 || size >= maxResultBytes {
+					return nil
+				}
+				continue // only complete the context of earlier matches
+			}
 
 			if match(sc.text) {
 				if len(res.Matches) >= limit || size >= maxResultBytes {
 					res.Truncated = true
-					return nil
+					if len(pending) == 0 || size >= maxResultBytes {
+						return nil
+					}
+					continue
 				}
 				if !needText {
 					ll.Text = trimLine(sc.text)

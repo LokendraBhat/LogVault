@@ -428,7 +428,7 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
     }
 
     const BACKLOG = 200;   // lines replayed when the page opens
-    let lastId = null;     // byte offset of the last line received (SSE id)
+    let lastId = null;     // resume point after the last line received (SSE id)
 
     function startStream(params) {
       if (es) es.close();
@@ -445,6 +445,9 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       es.addEventListener('rotated', (e) => {
         lastId = e.lastEventId;
         appendLine('──── log file ' + e.data + ' — following new content ────');
+      });
+      es.addEventListener('skipped', () => {
+        appendLine('──── too much was written while disconnected — some lines are not shown ────');
       });
       // EventSource retries by itself (resuming via Last-Event-ID); only
       // rebuild it if the browser gave up, resuming from the last offset.
