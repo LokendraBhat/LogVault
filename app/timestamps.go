@@ -31,7 +31,7 @@ var months = map[string]time.Month{
 
 var (
 	// 2026-12-10T06:00:01Z, 2026-12-10 06:00:01,123, [2026-12-10 06:00:01], 2026/12/10 06:00:01 +0545
-	isoRe = regexp.MustCompile(`(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(?: ?(Z|[+-]\d{2}:?\d{2}))?`)
+	isoRe = regexp.MustCompile(`(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(?: ?(Z|UTC|GMT|[+-]\d{2}:?\d{2}))?`)
 	// nginx / apache access logs: [10/Dec/2026:06:00:01 +0000]
 	clfRe = regexp.MustCompile(`(\d{2})/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-]\d{4})`)
 	// syslog: Dec 10 06:00:01 (no year)
@@ -59,12 +59,12 @@ func atoi(b []byte) int {
 	return n
 }
 
-// zoneFrom parses "Z", "+05:45", "+0545", "-07"; nil → server local zone.
+// zoneFrom parses "Z", "UTC", "GMT", "+05:45", "+0545", "-07"; nil → server local zone.
 func zoneFrom(z []byte) *time.Location {
 	if len(z) == 0 {
 		return time.Local
 	}
-	if z[0] == 'Z' {
+	if c := z[0]; c == 'Z' || c == 'U' || c == 'G' {
 		return time.UTC
 	}
 	s := strings.ReplaceAll(string(z[1:]), ":", "")
@@ -84,6 +84,9 @@ func validClock(mo time.Month, d, h, mi, s int) bool {
 
 func parseISO(line []byte) (time.Time, bool) {
 	m := isoRe.FindSubmatch(head(line))
+	if m == nil && len(line) > tsSearchBytes && line[0] == '{' {
+		m = isoRe.FindSubmatch(line[len(line)-tsSearchBytes:]) // Docker and logrus JSON put the time last
+	}
 	if m == nil {
 		return time.Time{}, false
 	}
@@ -184,8 +187,9 @@ func detectFormat(sample []byte) (tsParser, error) {
 	}, nil
 }
 
+// indented ignores a single space: it pads short level names (" INFO 2026-...").
 func indented(line []byte) bool {
-	return len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+	return bytes.HasPrefix(line, []byte("\t")) || bytes.HasPrefix(line, []byte("  ")) || bytes.HasPrefix(line, []byte(" \t"))
 }
 
 // ── Time-range arguments (from / to) ─────────────────────────────────────────

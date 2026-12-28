@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"html/template"
 	"io"
 	"net/http"
@@ -91,6 +93,7 @@ const (
 	tailBacklogMax       = 2000      // cap for ?n=
 	tailBacklogScanBytes = 4 << 20   // how far back to look for backlog lines
 	tailMaxResumeGap     = 8 << 20   // larger gaps on resume fall back to backlog
+	tailHeadBytes        = 1 << 10   // start of the file that identifies it on resume
 	tailMaxLineBytes     = 1 << 20   // a run with no newline is emitted at this size
 	tailFlushBytes       = 256 << 10 // flush an event early once this much is buffered
 	tailPollInterval     = 300 * time.Millisecond
@@ -141,12 +144,21 @@ func backlogOffset(f *os.File, size int64, n int) int64 {
 	return size
 }
 
+// tailID is the resume point sent to clients: the offset, plus a hash of how the
+// file begins up to there. After a rotation or truncation the hash differs, even
+// if the new file is already longer than the offset.
+func tailID(offset int64, head []byte) string {
+	h := fnv.New64a()
+	h.Write(head[:min(int64(len(head)), offset)])
+	return fmt.Sprintf("%d-%x", offset, h.Sum64())
+}
+
 // tailStreamHandler streams log lines via Server-Sent Events.
 //
 //   - Fresh connection: replays the last ?n= lines (default 200), then follows.
 //   - Resume: the Last-Event-ID header (sent automatically by EventSource on
-//     reconnect) or ?since= carries the byte offset to continue from, so
-//     nothing written during a disconnect is lost.
+//     reconnect) or ?since= carries the tailID to continue from. Lines that
+//     can't be sent any more are announced with a "rotated" or "skipped" event.
 //   - Lines are only sent once complete (newline-terminated); partial writes wait.
 //   - Truncation (copytruncate) and rotation (rename + new file) are detected:
 //     the old file is drained, the new one followed, and a "rotated" event sent.
@@ -175,12 +187,13 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serveLocalTailStream(w, r, fp, allowed)
+	serveLocalTailStream(w, r, rel, fp, allowed)
 }
 
-// serveLocalTailStream streams a local log file via Server-Sent Events. It ends
-// when allowed reports false, checked on every heartbeat (logout, expiry).
-func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, allowed func() bool) {
+// serveLocalTailStream streams the local log file fp, requested as name, via
+// Server-Sent Events. Every heartbeat it ends the stream if allowed reports false
+// (logout, expiry) or if name is a symlink that now leads to another file.
+func serveLocalTailStream(w http.ResponseWriter, r *http.Request, name, fp string, allowed func() bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
@@ -199,7 +212,8 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 	if sinceStr == "" {
 		sinceStr = q.Get("since")
 	}
-	since, sinceErr := strconv.ParseInt(sinceStr, 10, 64)
+	sinceOff, _, hasHash := strings.Cut(sinceStr, "-")
+	since, sinceErr := strconv.ParseInt(sinceOff, 10, 64)
 	haveSince := sinceStr != "" && sinceErr == nil && since >= 0
 
 	var (
@@ -207,6 +221,7 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 		watch    *tailWatcher
 		sub      *tailSub
 		replaced bool
+		head     []byte // first bytes of the file, up to tailHeadBytes
 		pos      int64
 	)
 	rel := relLogPath(fp)
@@ -228,12 +243,15 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 		size := fi.Size()
 		pos = backlogOffset(f, size, backlog)
 		replaced = false
+		head = make([]byte, tailHeadBytes)
+		n, _ := f.ReadAt(head, 0)
+		head = head[:n]
 		if haveSince {
+			replaced = since > size || hasHash && tailID(since, head) != sinceStr
 			switch {
-			case since <= size && size-since <= tailMaxResumeGap:
+			case !replaced && size-since <= tailMaxResumeGap:
 				pos = since
-			case since > size: // file shrank while we were away: truncated or rotated
-				replaced = true
+			case replaced: // truncated or rotated while we were away
 				if size <= tailMaxResumeGap {
 					pos = 0
 				}
@@ -268,7 +286,7 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 		if out.Len() == 0 {
 			return
 		}
-		fmt.Fprintf(w, "id: %d\n", lineEnd())
+		fmt.Fprintf(w, "id: %s\n", tailID(lineEnd(), head))
 		w.Write(out.Bytes())
 		io.WriteString(w, "\n")
 		out.Reset()
@@ -290,7 +308,7 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 	}
 	sendRotated := func(reason string) {
 		flushEvent()
-		fmt.Fprintf(w, "id: %d\nevent: rotated\ndata: %s\n\n", lineEnd(), reason)
+		fmt.Fprintf(w, "id: %s\nevent: rotated\ndata: %s\n\n", tailID(lineEnd(), head), reason)
 		flusher.Flush()
 	}
 	applyData := func(off int64, data []byte) bool {
@@ -301,6 +319,9 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			data = data[pos-off:]
 		} else if off > pos {
 			return false
+		}
+		if room := tailHeadBytes - len(head); room > 0 && pos == int64(len(head)) {
+			head = append(head, data[:min(room, len(data))]...)
 		}
 		pos += int64(len(data))
 		pending = append(pending, data...)
@@ -331,7 +352,7 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			if pos <= ev.size {
 				return true // our position is still valid in the new file
 			}
-			pos, pending = 0, nil
+			pos, pending, head = 0, nil, nil
 			sendRotated("truncated")
 			return true
 		}
@@ -341,17 +362,21 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 			emitLine(line)
 		}
 		flushEvent() // old file's lines carry the old file's offset
-		pos = 0
+		pos, head = 0, nil
 		sendRotated("rotated")
 		return true
 	}
 
 	// Tell the client where it is, so "Clear" and reconnects can resume.
 	io.WriteString(w, "retry: 2000\n")
-	fmt.Fprintf(w, "id: %d\nevent: ready\ndata: %d\n\n", lineEnd(), lineEnd())
+	fmt.Fprintf(w, "id: %s\nevent: ready\ndata: %d\n\n", tailID(lineEnd(), head), lineEnd())
 	flusher.Flush()
 	if replaced {
 		sendRotated("rotated")
+	}
+	if haveSince && pos > 0 && (replaced || pos != since) {
+		io.WriteString(w, "event: skipped\ndata: too much was written while disconnected\n\n")
+		flusher.Flush()
 	}
 	if len(catchup) > 0 {
 		if !applyData(pos, catchup) {
@@ -396,6 +421,13 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, all
 				return
 			}
 			flushEvent()
+			_, cur, err := resolveLocalAuthorized(name, accessFromRequest(r), false)
+			if errors.Is(err, errOutside) || err == nil && cur != fp {
+				// The client reconnects at the start of the new file, with a new check.
+				fmt.Fprintf(w, "id: %s\nevent: rotated\ndata: rotated\n\n", tailID(0, nil))
+				flusher.Flush()
+				return
+			}
 			io.WriteString(w, ": ping\n\n")
 			flusher.Flush()
 		}

@@ -137,7 +137,7 @@ Click **⊞ Tail** to open the real-time log tail:
 - Opens with the last 200 lines for context, then streams new lines via Server-Sent Events
 - Only complete lines are sent — half-written lines are held until their newline arrives
 - Follows log rotation (rename + new file) and truncation (`copytruncate`), with a marker in the view
-- Auto-reconnects and resumes from the exact byte offset, so no lines are lost during a disconnect
+- Auto-reconnects and resumes after the last line received; if lines were lost meanwhile (log rotated, or more than 8 MB written), a marker says so
 - New lines are batched into one event per poll, keeping high-volume logs cheap to stream
 - Heartbeat every 15s keeps reverse proxies (nginx `proxy_read_timeout`) from dropping idle streams
 - Streams end after logout or session expiry (checked every 15 seconds)

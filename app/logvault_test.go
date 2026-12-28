@@ -379,7 +379,8 @@ func TestTailEventIDs(t *testing.T) {
 	pos, events, seen := -1, 0, 0
 	for l := range openTail(t, "/tail-stream/team-a/app.log?n=2000", s) {
 		if id, ok := strings.CutPrefix(l, "id: "); ok {
-			n, _ := strconv.Atoi(id)
+			off, _, _ := strings.Cut(id, "-")
+			n, _ := strconv.Atoi(off)
 			// The id line comes before its data lines, so compare one event later.
 			if pos >= 0 && events > 0 && pos != seen*300 {
 				t.Fatalf("event %d has id %d after %d bytes of lines", events, pos, seen*300)

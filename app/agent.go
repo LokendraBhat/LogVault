@@ -154,7 +154,7 @@ func agentMux(token string) http.Handler {
 			writeJSONError(w, http.StatusBadRequest, "cannot tail a directory")
 			return
 		}
-		serveLocalTailStream(w, r, fp, func() bool { return true })
+		serveLocalTailStream(w, r, rel, fp, func() bool { return true })
 	})
 
 	return mux
