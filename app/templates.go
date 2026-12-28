@@ -181,8 +181,8 @@ var browserTmpl = template.Must(template.New("browser").Parse(`<!DOCTYPE html>
         <div class="file-size">{{.Size}}</div>
         <div class="file-modified">{{.Modified}}</div>
         <div class="actions">
-          <a class="view-btn" href="{{.ViewURL}}">≡ View</a>
-          <a class="tail-btn" href="{{.TailURL}}">⊞ Tail</a>
+          {{if .ViewURL}}<a class="view-btn" href="{{.ViewURL}}">≡ View</a>
+          <a class="tail-btn" href="{{.TailURL}}">⊞ Tail</a>{{end}}
           <a class="download-btn" href="{{.DownloadURL}}">↓ Download</a>
         </div>
       </div>

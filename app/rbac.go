@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -160,6 +161,7 @@ func (a *Access) ScopeFor(source, rel string) (string, bool) {
 
 // PrefixesUnder returns a copy of relevant grant prefixes that are equal to
 // or below rel (used when rel is an ancestor folder being browsed/searched).
+// Prefixes inside another returned prefix are left out.
 func (a *Access) PrefixesUnder(source, rel string) []string {
 	if a == nil {
 		return nil
@@ -177,7 +179,14 @@ func (a *Access) PrefixesUnder(source, rel string) []string {
 			out = append(out, p)
 		}
 	}
-	return out
+	slices.SortFunc(out, func(x, y string) int { return len(x) - len(y) })
+	roots := out[:0]
+	for _, p := range out {
+		if !slices.ContainsFunc(roots, func(r string) bool { return p == r || strings.HasPrefix(p, r+"/") }) {
+			roots = append(roots, p)
+		}
+	}
+	return roots
 }
 
 func mergeAccess(dst *Access, src *Access) {
@@ -313,7 +322,7 @@ func parseGrants(raw []string) (*Access, error) {
 			acc.SourceAll[source] = true
 			continue
 		}
-		if !strings.HasPrefix(rest, "/") || strings.ContainsAny(rest, " \t\r\n\\") {
+		if !strings.HasPrefix(rest, "/") || strings.ContainsAny(rest, "\t\r\n\\") {
 			return nil, fmt.Errorf("invalid grant %q", g)
 		}
 		trimmed := strings.TrimPrefix(rest, "/")
@@ -406,6 +415,24 @@ func loadRBAC(path string) error {
 	}
 	rbac = store
 	return nil
+}
+
+// localGrantWarnings lists granted local folders that can't match anything.
+func localGrantWarnings() []string {
+	var out []string
+	for _, u := range rbac.users {
+		for _, g := range u.access.Prefixes[localSource] {
+			canon, _, err := resolveLocalAuthorized(g, allowAllAccess, false)
+			switch {
+			case err != nil:
+				out = append(out, fmt.Sprintf("user %q: granted folder %q was not found", u.name, g))
+			case canon != g:
+				out = append(out, fmt.Sprintf("user %q: granted folder %q is a symlink; grant its target %q instead", u.name, g, canon))
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func (s *rbacStore) verifyLogin(username, password string) *rbacUser {

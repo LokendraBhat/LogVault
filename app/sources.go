@@ -123,7 +123,7 @@ func qualifyPath(source, rel string) string {
 	if source == localSource {
 		return rel
 	}
-	rel = strings.Trim(strings.TrimSpace(rel), "/")
+	rel = strings.Trim(rel, "/")
 	if rel == "" {
 		return source + ":/"
 	}
@@ -169,7 +169,23 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 	access := accessFromContext(ctx)
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return listLocalLogs(rel, recursive, withTimes, access)
+		if clean, err := cleanRelPath(rel); err != nil || clean != "" || recursive {
+			return listLocalLogs(rel, recursive, withTimes, access)
+		}
+		// The top level also shows the remote sources, so callers can find them.
+		res := &ListResult{Entries: []APIEntry{}}
+		if access.HasSource(localSource) {
+			var err error
+			if res, err = listLocalLogs("", false, withTimes, access); err != nil {
+				return nil, err
+			}
+		}
+		for _, id := range remoteSourceOrder {
+			if access.HasSource(id) {
+				res.Entries = append(res.Entries, APIEntry{Path: qualifyPath(id, ""), Name: id + ":", Type: "dir"})
+			}
+		}
+		return res, nil
 	}
 	if !access.HasSource(source) {
 		return nil, errOutside
@@ -190,6 +206,9 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 		merged := &ListResult{Path: rel, Entries: []APIEntry{}}
 		for _, p := range prefixes {
 			res, err := remoteList(ctx, source, p, true, withTimes, p)
+			if errors.Is(err, errNotFound) {
+				continue // a granted folder that doesn't exist must not hide the others
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -311,24 +330,10 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 	if len(prefixes) == 0 {
 		return nil, errOutside
 	}
-	sort.Slice(prefixes, func(i, j int) bool { return len(prefixes[i]) < len(prefixes[j]) })
-	var roots []string
-	for _, p := range prefixes {
-		covered := false
-		for _, r := range roots {
-			if p == r || strings.HasPrefix(p, r+"/") {
-				covered = true
-				break
-			}
-		}
-		if !covered {
-			roots = append(roots, p)
-		}
-	}
 	desired := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	merged := &SearchResult{Query: opt.Query, Path: cleanRel, Matches: []SearchMatch{}}
 	seen := map[string]bool{}
-	for _, p := range roots {
+	for _, p := range prefixes {
 		remaining := desired - len(merged.Matches)
 		if remaining <= 0 {
 			merged.Truncated = true
@@ -337,6 +342,9 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 		o := opt
 		o.Limit = remaining
 		res, err := remoteSearch(ctx, source, p, o, p)
+		if errors.Is(err, errNotFound) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -390,10 +398,13 @@ func remoteStatusError(source string, resp *http.Response) error {
 	case http.StatusForbidden:
 		return errOutside
 	case http.StatusUnauthorized:
-		return fmt.Errorf("source %s rejected credentials", source)
+		return fmt.Errorf("%w: %s rejected the agent token", errRemoteUnavailable, source)
 	default:
 		if msg == "" {
 			msg = http.StatusText(resp.StatusCode)
+		}
+		if resp.StatusCode >= 500 {
+			return fmt.Errorf("%w: %s: %s", errRemoteUnavailable, source, msg)
 		}
 		return fmt.Errorf("source %s: %s", source, msg)
 	}
@@ -422,7 +433,7 @@ func remoteJSON(ctx context.Context, source, endpoint string, q url.Values, out 
 		return remoteStatusError(source, resp)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out); err != nil {
-		return fmt.Errorf("source %s returned an invalid response", source)
+		return fmt.Errorf("%w: %s returned an invalid response", errRemoteUnavailable, source)
 	}
 	return nil
 }
@@ -532,7 +543,7 @@ func remoteDownloadRequest(ctx context.Context, source, rel, rangeHeader, scope 
 	return resp, nil
 }
 
-func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope string) {
+func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope string, allowed func() bool) {
 	src, err := remoteSourceOrErr(source)
 	if err != nil {
 		httpLogError(w, r, err)
@@ -565,19 +576,12 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope 
 	}
 	resp, err := src.streamClient.Do(req)
 	if err != nil {
-		http.Error(w, "Remote source unavailable", http.StatusBadGateway)
+		httpLogError(w, r, fmt.Errorf("%w: %s", errRemoteUnavailable, source))
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		e := remoteStatusError(source, resp)
-		if errors.Is(e, errNotFound) {
-			http.NotFound(w, r)
-		} else if errors.Is(e, errOutside) {
-			http.Error(w, "Access denied", http.StatusForbidden)
-		} else {
-			http.Error(w, "Remote source error", http.StatusBadGateway)
-		}
+		httpLogError(w, r, remoteStatusError(source, resp))
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -587,7 +591,10 @@ func remoteTailProxy(w http.ResponseWriter, r *http.Request, source, rel, scope 
 	w.WriteHeader(http.StatusOK)
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := resp.Body.Read(buf)
+		n, err := resp.Body.Read(buf) // the agent's heartbeat wakes idle streams
+		if !allowed() {
+			return
+		}
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return

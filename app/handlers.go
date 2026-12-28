@@ -22,13 +22,15 @@ func entryViewsFromAPI(entries []APIEntry) []EntryView {
 			Modified: e.Modified,
 		}
 		if ev.IsDir {
-			ev.BrowseURL = p("/browse/" + e.Path)
+			ev.BrowseURL = pageURL("/browse/", e.Path)
 		} else {
 			ev.Size = formatSize(e.Size)
 			ev.SizeBytes = e.Size
-			ev.DownloadURL = p("/download/" + e.Path)
-			ev.TailURL = p("/tail/" + e.Path)
-			ev.ViewURL = p("/view/" + e.Path)
+			ev.DownloadURL = pageURL("/download/", e.Path)
+			if !e.Compressed { // the viewer shows raw bytes
+				ev.TailURL = pageURL("/tail/", e.Path)
+				ev.ViewURL = pageURL("/view/", e.Path)
+			}
 		}
 		views = append(views, ev)
 	}
@@ -82,7 +84,7 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 				entries = append(entries, EntryView{
 					Name:      id + ":",
 					IsDir:     true,
-					BrowseURL: p("/browse/" + id + ":/"),
+					BrowseURL: pageURL("/browse/", id+":/"),
 				})
 			}
 		}
@@ -186,7 +188,7 @@ func renderViewPage(w http.ResponseWriter, linkPath, displayPath string, raw []b
 		ContentJSON:  template.JS(contentJSON),
 		LineCount:    lineCount,
 		Truncated:    truncated,
-		DownloadURL:  p("/download/" + linkPath),
+		DownloadURL:  pageURL("/download/", linkPath),
 		BrowseURL:    browseURLFromFilePath(linkPath),
 		AuthEnabled:  auth.enabled,
 		LogoutAction: p("/logout"),

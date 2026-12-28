@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -34,6 +35,12 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// pageURL returns the URL of an app page (such as "/view/") for a log path,
+// escaping characters like # and ? in file names.
+func pageURL(page, logPath string) string {
+	return (&url.URL{Path: p(page + logPath)}).EscapedPath()
+}
+
 // envBool reads an on/off environment variable; unset means off.
 func envBool(key string) bool {
 	v := os.Getenv(key)
@@ -54,6 +61,18 @@ func p(path string) string {
 		return path
 	}
 	return basePath + path
+}
+
+// listenAndServe runs the server with timeouts that drop stalled clients. There
+// is no write timeout because live tails stay open.
+func listenAndServe(addr string, h http.Handler) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return srv.ListenAndServe()
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -127,6 +146,9 @@ func main() {
 			fmt.Println("RBAC_FILE set — ignoring AUTH_USER, AUTH_PASSWORD, and API_TOKEN")
 		}
 		fmt.Printf("RBAC enabled — %d users loaded\n", len(rbac.users))
+		for _, w := range localGrantWarnings() {
+			fmt.Println("Warning: " + w)
+		}
 	} else {
 		user := os.Getenv("AUTH_USER")
 		pass := os.Getenv("AUTH_PASSWORD")
@@ -151,6 +173,7 @@ func main() {
 	}
 
 	trustProxy = envBool("TRUST_PROXY")
+	cookieSecure = envBool("COOKIE_SECURE")
 	if v := os.Getenv("MAX_LOGIN_ATTEMPTS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxLoginAttempts = n
@@ -203,13 +226,7 @@ func main() {
 	mux.HandleFunc(p("/logo"), logoHandler)
 
 	fmt.Printf("LogVault running on :%s — serving %s\n", port, logsDir)
-	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	if err := srv.ListenAndServe(); err != nil {
+	if err := listenAndServe(":"+port, mux); err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
 		os.Exit(1)
 	}

@@ -19,7 +19,7 @@ func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errOutside):
 		http.Error(w, "Access denied", http.StatusForbidden)
 	case errors.Is(err, errRemoteUnavailable):
-		http.Error(w, "Remote source unavailable", http.StatusBadGateway)
+		http.Error(w, err.Error(), http.StatusBadGateway)
 	default:
 		http.NotFound(w, r)
 	}
@@ -86,13 +86,15 @@ func listDir(root *os.Root, relDir string, relBase string, access *Access) ([]En
 			Modified: info.ModTime().Format("2006-01-02 15:04"),
 		}
 		if info.IsDir() {
-			ev.BrowseURL = p("/browse/" + rel)
+			ev.BrowseURL = pageURL("/browse/", rel)
 		} else {
 			ev.Size = formatSize(info.Size())
 			ev.SizeBytes = info.Size()
-			ev.DownloadURL = p("/download/" + rel)
-			ev.TailURL = p("/tail/" + rel)
-			ev.ViewURL = p("/view/" + rel)
+			ev.DownloadURL = pageURL("/download/", rel)
+			if !strings.HasSuffix(e.Name(), ".gz") { // the viewer shows raw bytes
+				ev.TailURL = pageURL("/tail/", rel)
+				ev.ViewURL = pageURL("/view/", rel)
+			}
 		}
 		result = append(result, ev)
 	}
@@ -115,7 +117,7 @@ func buildCrumbs(subPath string) []Crumb {
 	for i, part := range parts {
 		crumbs[i] = Crumb{
 			Name:   part,
-			URL:    p("/browse/" + strings.Join(parts[:i+1], "/")),
+			URL:    pageURL("/browse/", strings.Join(parts[:i+1], "/")),
 			IsLast: i == len(parts)-1,
 		}
 	}
@@ -128,7 +130,7 @@ func parentURL(subPath string) string {
 	if idx < 0 {
 		return p("/browse/")
 	}
-	return p("/browse/" + subPath[:idx])
+	return pageURL("/browse/", subPath[:idx])
 }
 
 // browseURLFromFilePath returns the browse URL for the directory containing
@@ -138,5 +140,5 @@ func browseURLFromFilePath(name string) string {
 	if idx < 0 {
 		return p("/browse/")
 	}
-	return p("/browse/" + name[:idx])
+	return pageURL("/browse/", name[:idx])
 }

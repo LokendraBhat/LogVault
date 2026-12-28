@@ -61,7 +61,7 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 		qualified = filePath
 	}
 
-	streamURL := p("/tail-stream/" + qualified)
+	streamURL := pageURL("/tail-stream/", qualified)
 	streamURLJSON, _ := json.Marshal(streamURL)
 
 	data := TailPageData{
@@ -79,6 +79,9 @@ func tailPageHandler(w http.ResponseWriter, r *http.Request) {
 
 // ── Live tail stream ─────────────────────────────────────────────────────────
 
+// tailHeartbeat keeps proxies from closing idle streams. A variable for tests.
+var tailHeartbeat = 15 * time.Second
+
 const (
 	tailBacklogDefault   = 200       // lines replayed on a fresh connection (?n=)
 	tailBacklogMax       = 2000      // cap for ?n=
@@ -87,7 +90,6 @@ const (
 	tailMaxLineBytes     = 1 << 20   // a run with no newline is emitted at this size
 	tailFlushBytes       = 256 << 10 // flush an event early once this much is buffered
 	tailPollInterval     = 300 * time.Millisecond
-	tailHeartbeat        = 15 * time.Second // keeps proxies from closing idle streams
 )
 
 // backlogOffset returns the byte offset where the last n lines of f begin,
@@ -152,6 +154,7 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
+	allowed := func() bool { return sessionPrincipal(r) != nil }
 	source, rel := splitSourcePath(name)
 	rel = strings.TrimLeft(rel, "/")
 	if source != localSource {
@@ -160,7 +163,7 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 			httpLogError(w, r, err)
 			return
 		}
-		remoteTailProxy(w, r, source, clean, scope)
+		remoteTailProxy(w, r, source, clean, scope, allowed)
 		return
 	}
 
@@ -168,11 +171,12 @@ func tailStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serveLocalTailStream(w, r, fp)
+	serveLocalTailStream(w, r, fp, allowed)
 }
 
-// serveLocalTailStream streams a local log file via Server-Sent Events.
-func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string) {
+// serveLocalTailStream streams a local log file via Server-Sent Events. It ends
+// when allowed reports false, checked on every heartbeat (logout, expiry).
+func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string, allowed func() bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
@@ -377,6 +381,9 @@ func serveLocalTailStream(w http.ResponseWriter, r *http.Request, fp string) {
 			}
 			flushEvent()
 		case <-heartbeat.C:
+			if !allowed() {
+				return
+			}
 			flushEvent()
 			io.WriteString(w, ": ping\n\n")
 			flusher.Flush()
