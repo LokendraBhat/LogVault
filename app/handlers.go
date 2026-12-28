@@ -6,96 +6,63 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
-func entryViewsFromAPI(entries []APIEntry) []EntryView {
+// entryViews prepares a listing of folder dir for the page: folders first, then
+// by name. Links use the name as listed, so a symlink keeps its own path.
+func entryViews(dir string, entries []APIEntry) []EntryView {
 	views := make([]EntryView, 0, len(entries))
 	for _, e := range entries {
-		ev := EntryView{
-			Name:     e.Name,
-			IsDir:    e.Type == "dir",
-			Modified: e.Modified,
+		logPath := path.Join(dir, e.Name)
+		ev := EntryView{Name: e.Name, IsDir: e.Type == "dir", Modified: e.Modified}
+		if t, err := time.Parse(tsLayout, e.Modified); err == nil {
+			ev.Modified = t.Local().Format("2006-01-02 15:04")
 		}
 		if ev.IsDir {
-			ev.BrowseURL = pageURL("/browse/", e.Path)
+			ev.BrowseURL = pageURL("/browse/", logPath)
 		} else {
 			ev.Size = formatSize(e.Size)
 			ev.SizeBytes = e.Size
-			ev.DownloadURL = pageURL("/download/", e.Path)
+			ev.DownloadURL = pageURL("/download/", logPath)
 			if !e.Compressed { // the viewer shows raw bytes
-				ev.TailURL = pageURL("/tail/", e.Path)
-				ev.ViewURL = pageURL("/view/", e.Path)
+				ev.TailURL = pageURL("/tail/", logPath)
+				ev.ViewURL = pageURL("/view/", logPath)
 			}
 		}
 		views = append(views, ev)
 	}
+	slices.SortFunc(views, func(a, b EntryView) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
 	return views
 }
 
 func browseHandler(w http.ResponseWriter, r *http.Request) {
-	subPath := strings.TrimPrefix(r.URL.Path, p("/browse/"))
-	subPath = strings.Trim(subPath, "/")
+	subPath := strings.Trim(strings.TrimPrefix(r.URL.Path, p("/browse/")), "/")
 	source, rel := splitSourcePath(subPath)
-	rel = strings.TrimLeft(rel, "/")
-
-	access := accessFromRequest(r)
-	var entries []EntryView
 	if source == localSource {
-		subPath = rel
-		if rel == "" && authModeCurrent == authModeRBAC && !access.HasSource(localSource) {
-			// Remote-only user at the global root: show allowed remote sources only.
-		} else {
-			canonRel, _, err := resolveLocalAuthorized(rel, access, true)
-			if err != nil {
-				httpLogError(w, r, err)
-				return
-			}
-			logRoot, err := openLogsRoot()
-			if err != nil {
-				httpLogError(w, r, err)
-				return
-			}
-			defer logRoot.Close()
-			fsRel := relRoot(canonRel)
-			info, err := logRoot.Stat(fsRel)
-			if err != nil {
-				httpLogError(w, r, mapRootErr(err))
-				return
-			}
-			if !info.IsDir() {
-				http.NotFound(w, r)
-				return
-			}
-			entries, err = listDir(logRoot, fsRel, subPath, access)
-			if err != nil {
-				entries = []EntryView{}
-			}
-		}
-		if subPath == "" {
-			for _, id := range remoteSourceOrder {
-				if !access.HasSource(id) {
-					continue
-				}
-				entries = append(entries, EntryView{
-					Name:      id + ":",
-					IsDir:     true,
-					BrowseURL: pageURL("/browse/", id+":/"),
-				})
-			}
-		}
-	} else {
-		res, err := listSourceLogs(r.Context(), source, rel, false, false)
-		if err != nil {
-			httpLogError(w, r, err)
-			return
-		}
-		entries = entryViewsFromAPI(res.Entries)
+		subPath = strings.TrimLeft(rel, "/")
 	}
+	res, err := listSourceLogs(r.Context(), source, rel, false, false)
+	if err != nil {
+		httpLogError(w, r, err)
+		return
+	}
+	entries := entryViews(subPath, res.Entries)
 
 	data := PageData{
 		Entries:      entries,
@@ -167,8 +134,7 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(rel)))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
-	io.Copy(w, f)
+	http.ServeContent(w, r, "", fi.ModTime(), f) // supports resuming
 }
 
 // renderViewPage shows raw. linkPath is the path used in URLs, displayPath the

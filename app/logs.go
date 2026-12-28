@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -84,20 +85,7 @@ func relFromAbs(abs string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-// resolveLogPath maps a client-supplied relative path ("api/app.log", "/api",
-// "") to a lexical absolute path inside logsDir. Symlink confinement is
-// enforced when files are opened through logsRoot/openLogHandle.
-func resolveLogPath(rel string) (string, error) {
-	rel = strings.Trim(strings.TrimPrefix(rel, logsDir), "/")
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(rel)))
-	base := filepath.Clean(logsDir)
-	if fp != base && !strings.HasPrefix(fp, base+string(os.PathSeparator)) {
-		return "", errOutside
-	}
-	return fp, nil
-}
-
-// relLogPath is the inverse of resolveLogPath: absolute → path relative to logsDir.
+// relLogPath maps an absolute path under logsDir to one relative to it.
 func relLogPath(abs string) string {
 	rel, err := relFromAbs(abs)
 	if err != nil || rel == "." {
@@ -238,6 +226,7 @@ func resolveLocalAuthorized(rel string, access *Access, allowAncestor bool) (can
 // ── Log file handle ──────────────────────────────────────────────────────────
 
 type logFile struct {
+	ctx  context.Context // reading stops when it is cancelled
 	path string
 	info fs.FileInfo
 	f    *os.File
@@ -245,7 +234,7 @@ type logFile struct {
 	zr   *gzip.Reader
 }
 
-func openLog(fp string) (*logFile, error) {
+func openLog(ctx context.Context, fp string) (*logFile, error) {
 	f, fi, err := openLogHandle(fp)
 	if err != nil {
 		return nil, err
@@ -257,7 +246,7 @@ func openLog(fp string) (*logFile, error) {
 	fp = filepath.Clean(fp)
 	var magic [2]byte
 	n, _ := f.ReadAt(magic[:], 0)
-	return &logFile{path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
+	return &logFile{ctx: ctx, path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
 }
 
 func (lf *logFile) Close() {
@@ -267,14 +256,27 @@ func (lf *logFile) Close() {
 	lf.f.Close()
 }
 
+// ctxReader fails once ctx is cancelled, so scans stop when the client leaves.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(b []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(b)
+}
+
 // reader returns a reader over the (uncompressed) content from byte `start`.
 // Gzip streams can't seek, so for them start must be 0.
 func (lf *logFile) reader(start int64) (*bufio.Reader, error) {
 	size := lf.info.Size()
 	if !lf.gz {
-		return bufio.NewReaderSize(io.NewSectionReader(lf.f, start, size-start), 64<<10), nil
+		return bufio.NewReaderSize(ctxReader{lf.ctx, io.NewSectionReader(lf.f, start, size-start)}, 64<<10), nil
 	}
-	zr, err := gzip.NewReader(io.NewSectionReader(lf.f, 0, size))
+	zr, err := gzip.NewReader(ctxReader{lf.ctx, io.NewSectionReader(lf.f, 0, size)})
 	if err != nil {
 		return nil, errors.New("cannot read gzip file: " + err.Error())
 	}
@@ -514,7 +516,7 @@ type ListResult struct {
 // listLocalLogs lists a directory. With recursive=true it walks the whole subtree
 // and returns files only. With withTimes=true each file gets the timestamps of
 // its first and last log line, to find which (rotated) file covers a period.
-func listLocalLogs(rel string, recursive, withTimes bool, access *Access) (*ListResult, error) {
+func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, access *Access) (*ListResult, error) {
 	if access == nil {
 		access = allowAllAccess
 	}
@@ -552,7 +554,7 @@ func listLocalLogs(rel string, recursive, withTimes bool, access *Access) (*List
 			e.Compressed = strings.HasSuffix(info.Name(), ".gz")
 			if withTimes && timed < maxTimeSpanFiles {
 				timed++
-				if lf, err := openLog(abs); err == nil {
+				if lf, err := openLog(ctx, abs); err == nil {
 					if parse, err := lf.detectFormat(); err == nil {
 						first, last := lf.timeSpan(parse)
 						if !first.IsZero() {
@@ -597,6 +599,9 @@ func listLocalLogs(rel string, recursive, withTimes bool, access *Access) (*List
 	}
 
 	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil || d == nil {
 			return nil
 		}
@@ -626,7 +631,7 @@ func listLocalLogs(rel string, recursive, withTimes bool, access *Access) (*List
 		}
 		return nil
 	})
-	return res, nil
+	return res, ctx.Err()
 }
 
 // ── Reading ──────────────────────────────────────────────────────────────────
@@ -681,12 +686,12 @@ func trimLine(b []byte) string {
 //   - tail > 0: the last N lines (of the file, or of the from/to range)
 //   - from/to:  entries in that time range, limit per call, continue via cursor
 //   - otherwise `limit` lines starting at 1-based line `offset`
-func readLocalLog(rel string, o ReadOptions, access *Access) (*ReadResult, error) {
+func readLocalLog(ctx context.Context, rel string, o ReadOptions, access *Access) (*ReadResult, error) {
 	canonRel, fp, err := resolveLocalAuthorized(rel, access, false)
 	if err != nil {
 		return nil, err
 	}
-	lf, err := openLog(fp)
+	lf, err := openLog(ctx, fp)
 	if err != nil {
 		return nil, err
 	}
@@ -822,7 +827,7 @@ type SearchOptions struct {
 
 // searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
-func searchLocalLogs(rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
+func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
 	if opt.Query == "" {
 		return nil, errors.New("query is required")
 	}
@@ -884,7 +889,7 @@ func searchLocalLogs(rel string, opt SearchOptions, access *Access) (*SearchResu
 	}
 
 	scanFile := func(path string, single bool) error {
-		lf, err := openLog(path)
+		lf, err := openLog(ctx, path)
 		if err != nil {
 			return err
 		}
@@ -962,10 +967,13 @@ func searchLocalLogs(rel string, opt SearchOptions, access *Access) (*SearchResu
 		if err := scanFile(rootAbs, true); err != nil {
 			return nil, err
 		}
-		return res, nil
+		return res, ctx.Err()
 	}
 
 	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil || d == nil {
 			return nil
 		}
@@ -1001,5 +1009,5 @@ func searchLocalLogs(rel string, opt SearchOptions, access *Access) (*SearchResu
 		scanFile(abs, false)
 		return nil
 	})
-	return res, nil
+	return res, ctx.Err()
 }

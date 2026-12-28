@@ -170,13 +170,13 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
 		if clean, err := cleanRelPath(rel); err != nil || clean != "" || recursive {
-			return listLocalLogs(rel, recursive, withTimes, access)
+			return listLocalLogs(ctx, rel, recursive, withTimes, access)
 		}
 		// The top level also shows the remote sources, so callers can find them.
 		res := &ListResult{Entries: []APIEntry{}}
 		if access.HasSource(localSource) {
 			var err error
-			if res, err = listLocalLogs("", false, withTimes, access); err != nil {
+			if res, err = listLocalLogs(ctx, "", false, withTimes, access); err != nil {
 				return nil, err
 			}
 		}
@@ -291,7 +291,7 @@ func remoteExactScope(ctx context.Context, source, rel string) (clean, scope str
 func readSourceLog(ctx context.Context, source, rel string, o ReadOptions) (*ReadResult, error) {
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return readLocalLog(rel, o, accessFromContext(ctx))
+		return readLocalLog(ctx, rel, o, accessFromContext(ctx))
 	}
 	clean, scope, err := remoteExactScope(ctx, source, rel)
 	if err != nil {
@@ -309,7 +309,7 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 	access := accessFromContext(ctx)
 	rel = strings.TrimLeft(rel, "/")
 	if source == localSource {
-		return searchLocalLogs(rel, opt, access)
+		return searchLocalLogs(ctx, rel, opt, access)
 	}
 	if !access.HasSource(source) {
 		return nil, errOutside
