@@ -68,11 +68,6 @@ func sessionForToken(token string) (session, bool) {
 	return s, true
 }
 
-func validSession(token string) bool {
-	_, ok := sessionForToken(token)
-	return ok
-}
-
 func deleteSession(token string) {
 	sessionsMu.Lock()
 	delete(sessions, token)

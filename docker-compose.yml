@@ -25,7 +25,8 @@ services:
       # Remove or leave blank to run without authentication.
       # Both AUTH_USER and AUTH_PASSWORD must be set to enable auth.
       AUTH_USER: "admin"
-      AUTH_PASSWORD: "admin"
+      # Put AUTH_PASSWORD=<your password> in a .env file next to this one.
+      AUTH_PASSWORD: "${AUTH_PASSWORD:?set AUTH_PASSWORD in a .env file}"
 
       # ── Optional: custom port (default 8080) ─────────────────────────
       # PORT: 9000
@@ -41,9 +42,13 @@ services:
       #SESSION_TTL_HOURS: 12
 
       # ── Optional: login lockout after repeated failures ───────────────
-      # Global counter (not per-IP/user) — resets on container restart.
+      # Counted per client IP + username — resets on container restart.
+      # The first lockout is 1 minute and doubles up to LOGIN_LOCKOUT_HOURS.
       MAX_LOGIN_ATTEMPTS: 5
-      LOGIN_LOCKOUT_HOURS: 12
+      LOGIN_LOCKOUT_HOURS: 1
+      # Set to true only when every request comes through your reverse proxy:
+      # the client IP is then read from X-Forwarded-For.
+      #TRUST_PROXY: "true"
 
       # ── Optional: JSON API + MCP server for AI assistants ─────────────
       # Bearer token for /api/* and /mcp. Generate one: openssl rand -hex 32

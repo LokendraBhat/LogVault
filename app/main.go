@@ -34,6 +34,20 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// envBool reads an on/off environment variable; unset means off.
+func envBool(key string) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid %s %q: use true or false\n", key, v)
+		os.Exit(1)
+	}
+	return b
+}
+
 // p returns an absolute URL path with the basePath prefix applied.
 func p(path string) string {
 	if basePath == "" {
@@ -136,6 +150,7 @@ func main() {
 		}
 	}
 
+	trustProxy = envBool("TRUST_PROXY")
 	if v := os.Getenv("MAX_LOGIN_ATTEMPTS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxLoginAttempts = n
