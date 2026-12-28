@@ -156,7 +156,8 @@ func relRoot(fsRel string) string {
 
 // canonicalLocalRel resolves every path component and symlink inside root,
 // returning a clean path relative to the log root. Absolute symlinks, escapes,
-// and symlink loops are rejected.
+// and symlink loops are rejected. If a component is missing, the path up to it
+// is returned with the error.
 func canonicalLocalRel(root *os.Root, rel string) (string, error) {
 	rel = strings.TrimLeft(strings.ReplaceAll(rel, "\\", "/"), "/")
 	pending := strings.Split(rel, "/")
@@ -178,7 +179,7 @@ func canonicalLocalRel(root *os.Root, rel string) (string, error) {
 		cur := strings.Join(append(append([]string{}, resolved...), comp), "/")
 		fi, err := root.Lstat(cur)
 		if err != nil {
-			return "", mapRootErr(err)
+			return cur, mapRootErr(err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			hops++
@@ -214,12 +215,15 @@ func resolveLocalAuthorized(rel string, access *Access, allowAncestor bool) (can
 		return "", "", err
 	}
 	defer root.Close()
-	canon, err := canonicalLocalRel(root, clean)
-	if err != nil {
-		return "", "", err
-	}
 	if access == nil {
 		access = allowAllAccess
+	}
+	canon, err := canonicalLocalRel(root, clean)
+	if err != nil {
+		if !access.AllowsOrAncestor(localSource, canon) {
+			err = errOutside // don't reveal which files exist elsewhere
+		}
+		return "", "", err
 	}
 	ok := access.Allows(localSource, canon)
 	if !ok && allowAncestor {

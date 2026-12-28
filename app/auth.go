@@ -187,6 +187,16 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 // ── Login / logout handlers ───────────────────────────────────────────────────
 
+// cookieSecure limits the session cookie to HTTPS (COOKIE_SECURE).
+var cookieSecure bool
+
+func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: "lv_session", Value: value, Path: basePath + "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: cookieSecure, SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 	if sessionPrincipal(r) != nil {
 		http.Redirect(w, r, p("/browse/"), http.StatusFound)
@@ -242,18 +252,7 @@ func loginPostHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		cookiePath := "/"
-		if basePath != "" {
-			cookiePath = basePath + "/"
-		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     "lv_session",
-			Value:    token,
-			Path:     cookiePath,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   int(sessionTTL.Seconds()),
-		})
+		setSessionCookie(w, token, int(sessionTTL.Seconds()))
 		http.Redirect(w, r, p("/browse/"), http.StatusFound)
 		return
 	}
@@ -273,13 +272,6 @@ func logoutHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deleteSession(sessionToken(r))
-	cookiePath := "/"
-	if basePath != "" {
-		cookiePath = basePath + "/"
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name: "lv_session", Value: "", Path: cookiePath,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
-	})
+	setSessionCookie(w, "", -1)
 	http.Redirect(w, r, p("/login"), http.StatusFound)
 }

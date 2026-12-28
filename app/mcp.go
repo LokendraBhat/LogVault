@@ -63,7 +63,8 @@ var mcpTools = []mcpTool{
 		Name:  "list_logs",
 		Title: "List log files",
 		Description: "List files and folders in the log directory. Top-level folders are usually one per service. " +
-			"Paths are relative to the logs root (use \"\" for the root). Set recursive=true to get every file in the subtree. " +
+			"Paths are relative to the logs root (use \"\" for the root). Entries like \"web-01:\" at the root are other servers: " +
+			"list or search them with a path such as \"web-01:/nginx\"; recursive listings and searches of the root cover only this server. Set recursive=true to get every file in the subtree. " +
 			"Set time_range=true to also get each file's first/last log timestamp — use it to find which (possibly rotated, " +
 			"e.g. app.log.1 or app.log.2.gz) file covers a period.",
 		InputSchema: map[string]any{

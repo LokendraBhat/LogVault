@@ -41,6 +41,9 @@ services:
       # ── Optional: session lifetime in hours (default 8) ───────────────
       #SESSION_TTL_HOURS: 12
 
+      # Set to true when the site is served over HTTPS.
+      #COOKIE_SECURE: "true"
+
       # ── Optional: login lockout after repeated failures ───────────────
       # Counted per client IP + username — resets on container restart.
       # The first lockout is 1 minute and doubles up to LOGIN_LOCKOUT_HOURS.

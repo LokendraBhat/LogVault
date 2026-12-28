@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -209,6 +210,9 @@ func TestRBACLocal(t *testing.T) {
 	for _, page := range []string{"browse/team-b", "download/team-b/secret.log", "view/team-b/secret.log", "tail/team-b/secret.log", "tail-stream/team-b/secret.log"} {
 		wantCode(t, page, do("/"+page, s, ""), 403)
 	}
+	// A missing file elsewhere must look the same as an existing one.
+	wantCode(t, "missing, not granted", do("/download/team-b/nope.log", s, ""), 403)
+	wantCode(t, "missing, granted", do("/download/team-a/nope.log", s, ""), 404)
 	if b := do("/api/search?q=-", s, "").Body.String(); !strings.Contains(b, "A-LINE") || strings.Contains(b, "A2-LINE") || strings.Contains(b, "B-SECRET") {
 		t.Errorf("search result: %s", b)
 	}
@@ -278,6 +282,128 @@ func TestTailRotation(t *testing.T) {
 	}
 }
 
+func TestTailEndsAfterLogout(t *testing.T) {
+	defer func(d time.Duration) { tailHeartbeat = d }(tailHeartbeat)
+	tailHeartbeat = 100 * time.Millisecond
+	for _, path := range []string{"team-a/app.log", "web:/nginx/app.log"} {
+		reset(t)
+		startAgent(t)
+		s := loginAs(t, "local:/team-a", "web:/nginx")
+		lines := openTail(t, "/tail-stream/"+path, s)
+		if !sawLine(lines, "ping", 5*time.Second) {
+			t.Fatal("no heartbeat")
+		}
+		deleteSession(s)
+		timeout := time.After(5 * time.Second)
+		for open := true; open; {
+			select {
+			case _, open = <-lines:
+			case <-timeout:
+				t.Fatalf("%s: tail still open after logout", path)
+			}
+		}
+	}
+}
+
+func TestGrants(t *testing.T) {
+	reset(t)
+	writeLog(t, "my app/app.log", "x\n")
+	os.Symlink("team-a", filepath.Join(logsDir, "current"))
+	s := loginAs(t, "local:/my app", "local:/typo", "local:/current")
+	wantCode(t, "folder with a space", do("/api/read?path=my%20app/app.log", s, ""), 200)
+	w := strings.Join(localGrantWarnings(), "\n")
+	if !strings.Contains(w, `"typo" was not found`) || !strings.Contains(w, `grant its target "team-a"`) || strings.Contains(w, "my app") {
+		t.Errorf("warnings: %s", w)
+	}
+	for _, g := range []string{"nope:/x", "local:/a/../b", "local:x", "local:/", "local:/a/"} {
+		if _, err := parseGrants([]string{g}); err == nil {
+			t.Errorf("grant %q accepted", g)
+		}
+	}
+}
+
+// ── Remote agent ─────────────────────────────────────────────────────────────
+
+// startAgent serves the test's log tree as agent "web" (with a nginx and a db
+// folder), plus "bad" with a wrong token and "down" that nobody answers.
+func startAgent(t *testing.T) {
+	t.Helper()
+	writeLog(t, "nginx/app.log", "R-NGINX\n")
+	writeLog(t, "nginx/sub/app.log", "R-SUB\n")
+	writeLog(t, "nginx2/app.log", "R-NGINX2\n")
+	writeLog(t, "db/secret.log", "R-DB\n")
+	os.Symlink("../db/secret.log", filepath.Join(logsDir, "nginx/link.log"))
+	srv := httptest.NewServer(agentMux("agent-token"))
+	t.Cleanup(srv.Close)
+	remoteSourceOrder = []string{"bad", "down", "web"}
+	for id, c := range map[string][2]string{"web": {srv.URL, "agent-token"}, "bad": {srv.URL, "wrong"}, "down": {"http://127.0.0.1:1", "x"}} {
+		remoteSources[id] = &remoteSource{id: id, apiBase: c[0], token: c[1], client: http.DefaultClient, streamClient: http.DefaultClient}
+	}
+}
+
+func TestRemoteAgent(t *testing.T) {
+	reset(t)
+	startAgent(t)
+	s := loginAs(t, "web:/nginx", "web:/nginx/sub", "web:/gone", "bad:*", "down:*")
+
+	wantCode(t, "granted", do("/api/read?path=web:/nginx/app.log", s, ""), 200)
+	for _, path := range []string{"web:/nginx2/app.log", "web:/db/secret.log", "web:/nginx/../db/secret.log", "web:/nginx/link.log"} {
+		wantCode(t, path, do("/api/read?path="+path, s, ""), 403)
+		wantCode(t, path, do("/download/"+strings.Replace(path, "nginx/../", "", 1), s, ""), 403)
+	}
+	for _, path := range []string{"bad:/nginx/app.log", "down:/nginx/app.log"} {
+		wantCode(t, path, do("/api/read?path="+path, s, ""), 502)
+	}
+	w := do("/browse/bad:/", s, "")
+	wantCode(t, "wrong agent token in the UI", w, 502)
+	if !strings.Contains(w.Body.String(), "rejected the agent token") {
+		t.Errorf("unclear message: %s", w.Body.String())
+	}
+
+	// "gone" doesn't exist and "nginx/sub" is inside "nginx": neither may break
+	// or repeat results.
+	list := do("/api/files?recursive=true&path=web:/", s, "")
+	wantCode(t, "recursive list", list, 200)
+	if n := strings.Count(list.Body.String(), "nginx/sub/app.log"); n != 1 {
+		t.Errorf("nginx/sub/app.log listed %d times", n)
+	}
+	search := do("/api/search?q=R-&path=web:/", s, "")
+	wantCode(t, "search", search, 200)
+	if b := search.Body.String(); !strings.Contains(b, "R-NGINX") || !strings.Contains(b, "R-SUB") || strings.Contains(b, "R-NGINX2") || strings.Contains(b, "R-DB") {
+		t.Errorf("search result: %s", b)
+	}
+
+	// A user without local grants still finds the remote sources, and only those.
+	if b := do("/api/files", s, "").Body.String(); !strings.Contains(b, `"web:/"`) || strings.Contains(b, "team-") {
+		t.Errorf("top-level list: %s", b)
+	}
+}
+
+func TestAgentAuth(t *testing.T) {
+	reset(t)
+	mux := agentMux("agent-token")
+	for _, c := range []struct {
+		token, url string
+		want       int
+	}{
+		{"", "/v1/read?path=team-a/app.log", 401},
+		{"wrong", "/v1/read?path=team-a/app.log", 401},
+		{"agent-token", "/v1/read?path=team-a/app.log", 200},
+		{"agent-token", "/v1/read?path=team-b/secret.log&scope=team-a", 403},
+		{"agent-token", "/v1/stat?path=team-b/secret.log&scope=team-a", 403},
+		{"agent-token", "/v1/download?path=team-b/secret.log&scope=team-a", 403},
+		{"agent-token", "/v1/tail?path=team-b/secret.log&scope=team-a", 403},
+		{"agent-token", "/v1/files?path=team-b&scope=team-a", 403},
+		{"agent-token", "/v1/read?path=team-a/app.log&scope=..", 403},
+	} {
+		r := httptest.NewRequest("GET", c.url, nil)
+		r.Header.Set("Authorization", "Bearer "+c.token)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		wantCode(t, c.token+" "+c.url, w, c.want)
+	}
+}
+
 // ── Page links ───────────────────────────────────────────────────────────────
 
 var hrefRe = regexp.MustCompile(`href="(/(?:browse|view|tail|download)/[^"]*)"`)
@@ -289,7 +415,7 @@ func checkLinks(t *testing.T, page string) int {
 	wantCode(t, page, w, 200)
 	links := hrefRe.FindAllStringSubmatch(w.Body.String(), -1)
 	for _, m := range links {
-		wantCode(t, page+" links to "+m[1], do(m[1], "", ""), 200)
+		wantCode(t, page+" links to "+m[1], do(html.UnescapeString(m[1]), "", ""), 200)
 	}
 	return len(links)
 }
@@ -297,7 +423,16 @@ func checkLinks(t *testing.T, page string) int {
 func TestPageLinks(t *testing.T) {
 	reset(t)
 	writeLog(t, "team-a/big.log", strings.Repeat("0123456789\n", 600000)) // over 5 MB: shows the download link
-	for page, atLeast := range map[string]int{"/browse/": 3, "/browse/team-a": 6, "/view/team-a/app.log": 1, "/view/team-a/big.log": 2, "/tail/team-a/app.log": 1} {
+	writeLog(t, "team-a/we#ird? 100%.log", "x\n")
+	writeLog(t, "team-a/old.log.gz", "x\n")
+	startAgent(t)
+	delete(remoteSources, "bad")
+	delete(remoteSources, "down")
+	remoteSourceOrder = []string{"web"}
+	if b := do("/browse/team-a", "", "").Body.String(); strings.Contains(b, "/view/team-a/old.log.gz") || !strings.Contains(b, "/download/team-a/old.log.gz") {
+		t.Error(".gz files should offer only Download")
+	}
+	for page, atLeast := range map[string]int{"/browse/": 3, "/browse/team-a": 6, "/view/team-a/app.log": 1, "/view/team-a/big.log": 2, "/tail/team-a/app.log": 1, "/view/team-a/we%23ird%3F%20100%25.log": 1, "/browse/web:/nginx": 6, "/view/web:/nginx/app.log": 1} {
 		if n := checkLinks(t, page); n < atLeast {
 			t.Errorf("%s: only %d links found", page, n)
 		}
