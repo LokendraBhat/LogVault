@@ -4,13 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -33,6 +40,12 @@ const (
 	maxListEntries    = 5000      // entries returned by a recursive list
 	maxTimeSpanFiles  = 500       // files given first/last times in a listing
 	lineCountLimit    = 256 << 20 // after a seek, line numbers are counted up to here
+	maxQueryBytes     = 1000
+	maxRegexSize      = 5000      // steps of a compiled regex; normal ones have under 200
+	maxMatchSteps     = 100 << 20 // regex size times line length, under a second
+	maxLateLines      = 1000      // entries after the time range in a row that end a scan
+	maxProbeTimes     = 1000      // timestamps compared per binary-search probe
+	maxResultBytes    = 512 << 10 // log text returned per read or search
 	timeDetectBytes   = 64 << 10  // sample used to detect a file's timestamp format
 	timeProbeBytes    = 256 << 10 // window read per binary-search probe
 	errPathOutsideMsg = "path is outside the logs directory"
@@ -41,45 +54,222 @@ const (
 var (
 	errOutside  = errors.New(errPathOutsideMsg)
 	errNotFound = errors.New("path not found")
+	errNoPerm   = errors.New("the server has no file permission to read this path")
 	errIsDir    = errors.New("path is a directory, not a file")
+	errNotFile  = errors.New("path is not a regular file")
 )
 
 const tsLayout = "2006-01-02T15:04:05Z07:00"
 
-// resolveLogPath maps a client-supplied relative path ("api/app.log", "/api",
-// "") to an absolute path inside logsDir, rejecting traversal attempts.
-// Symlinks inside logsDir are followed and re-checked.
-func resolveLogPath(rel string) (string, error) {
-	rel = strings.Trim(strings.TrimPrefix(rel, logsDir), "/")
-	fp := filepath.Clean(filepath.Join(logsDir, filepath.FromSlash(rel)))
-	base := filepath.Clean(logsDir)
-	if fp != base && !strings.HasPrefix(fp, base+string(os.PathSeparator)) {
-		return "", errOutside
+func mapRootErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	if real, err := filepath.EvalSymlinks(fp); err == nil {
-		realBase, _ := filepath.EvalSymlinks(base)
-		if realBase == "" {
-			realBase = base
-		}
-		if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
-			return "", errOutside
-		}
+	if errors.Is(err, fs.ErrNotExist) {
+		return errNotFound
 	}
-	return fp, nil
+	if errors.Is(err, fs.ErrPermission) {
+		return errNoPerm
+	}
+	return errOutside
 }
 
-// relLogPath is the inverse of resolveLogPath: absolute → path relative to logsDir.
+// openLogsRoot opens logsDir as an os.Root, which enforces confinement at the
+// filesystem level (including junctions/reparse points on Windows).
+func openLogsRoot() (*os.Root, error) {
+	r, err := os.OpenRoot(logsDir)
+	if err != nil {
+		return nil, mapRootErr(err)
+	}
+	return r, nil
+}
+
+// relFromAbs maps an absolute (lexical) path under logsDir to an os.Root path.
+func relFromAbs(abs string) (string, error) {
+	clean := filepath.Clean(abs)
+	base := filepath.Clean(logsDir)
+	if clean == base {
+		return ".", nil
+	}
+	if !strings.HasPrefix(clean, base+string(os.PathSeparator)) {
+		return "", errOutside
+	}
+	rel, err := filepath.Rel(base, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", errOutside
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// relLogPath maps an absolute path under logsDir to one relative to it.
 func relLogPath(abs string) string {
-	r, err := filepath.Rel(logsDir, abs)
-	if err != nil || r == "." {
+	rel, err := relFromAbs(abs)
+	if err != nil || rel == "." {
 		return ""
 	}
-	return filepath.ToSlash(r)
+	return rel
+}
+
+// openChecked opens rel, a path that access was already checked for. It refuses
+// if a symlink was swapped in since then, which could lead to another folder.
+func openChecked(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
+	// Opening a named pipe would wait until something writes to it.
+	if st, err := root.Stat(rel); err != nil {
+		return nil, nil, mapRootErr(err)
+	} else if !st.Mode().IsRegular() && !st.IsDir() {
+		return nil, nil, errNotFile
+	}
+	// O_NONBLOCK: a pipe may have been swapped in since the check above.
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, mapRootErr(err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, mapRootErr(err)
+	}
+	if !fi.Mode().IsRegular() && !fi.IsDir() {
+		f.Close()
+		return nil, nil, errNotFile
+	}
+	canon, err := canonicalLocalRel(root, rel)
+	if err == nil && relRoot(canon) != rel {
+		err = errOutside
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if cur, err := root.Lstat(rel); err != nil || !os.SameFile(fi, cur) {
+		f.Close()
+		return nil, nil, errNotFound // replaced while opening
+	}
+	return f, fi, nil
+}
+
+// openLogHandle opens a file inside logsDir through os.Root.
+func openLogHandle(fp string) (*os.File, fs.FileInfo, error) {
+	rel, err := relFromAbs(fp)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := openLogsRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	return openChecked(root, rel)
+}
+
+// statLogHandle stats a path inside logsDir through os.Root.
+func statLogHandle(fp string) (fs.FileInfo, error) {
+	rel, err := relFromAbs(fp)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openLogsRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	fi, err := root.Stat(rel)
+	if err != nil {
+		return nil, mapRootErr(err)
+	}
+	return fi, nil
+}
+
+func relRoot(fsRel string) string {
+	if fsRel == "" {
+		return "."
+	}
+	return fsRel
+}
+
+// canonicalLocalRel resolves every path component and symlink inside root,
+// returning a clean path relative to the log root. Absolute symlinks, escapes,
+// and symlink loops are rejected. If a component is missing, the path up to it
+// is returned with the error.
+func canonicalLocalRel(root *os.Root, rel string) (string, error) {
+	rel = strings.TrimLeft(strings.ReplaceAll(rel, "\\", "/"), "/")
+	pending := strings.Split(rel, "/")
+	resolved := []string{}
+	hops := 0
+	for len(pending) > 0 {
+		comp := pending[0]
+		pending = pending[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(resolved) == 0 {
+				return "", errOutside
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+		cur := strings.Join(append(append([]string{}, resolved...), comp), "/")
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			return cur, mapRootErr(err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 40 {
+				return "", errOutside
+			}
+			target, err := root.Readlink(cur)
+			if err != nil {
+				return "", mapRootErr(err)
+			}
+			target = strings.ReplaceAll(target, "\\", "/")
+			if strings.HasPrefix(target, "/") || (len(target) >= 2 && target[1] == ':') {
+				return "", errOutside
+			}
+			pending = append(strings.Split(target, "/"), pending...)
+			continue
+		}
+		resolved = append(resolved, comp)
+	}
+	return strings.Join(resolved, "/"), nil
+}
+
+// resolveLocalAuthorized canonicalizes rel and checks the RBAC access against
+// the resolved target. When allowAncestor is true, a directory that is an
+// ancestor of a granted prefix is also allowed (its listing is filtered).
+func resolveLocalAuthorized(rel string, access *Access, allowAncestor bool) (canonRel, abs string, err error) {
+	clean, err := cleanRelPath(rel)
+	if err != nil {
+		return "", "", err
+	}
+	root, err := openLogsRoot()
+	if err != nil {
+		return "", "", err
+	}
+	defer root.Close()
+	canon, err := canonicalLocalRel(root, clean)
+	if err != nil {
+		if !access.AllowsOrAncestor(localSource, canon) {
+			err = errOutside // don't reveal which files exist elsewhere
+		}
+		return "", "", err
+	}
+	ok := access.Allows(localSource, canon)
+	if !ok && allowAncestor {
+		ok = access.AllowsOrAncestor(localSource, canon)
+	}
+	if !ok {
+		return "", "", errOutside
+	}
+	return canon, filepath.Join(logsDir, filepath.FromSlash(canon)), nil
 }
 
 // ── Log file handle ──────────────────────────────────────────────────────────
 
 type logFile struct {
+	ctx  context.Context // reading stops when it is cancelled
+	slot *searchSlot     // set while searching: long scans take turns
 	path string
 	info fs.FileInfo
 	f    *os.File
@@ -87,21 +277,19 @@ type logFile struct {
 	zr   *gzip.Reader
 }
 
-func openLog(fp string) (*logFile, error) {
-	fi, err := os.Stat(fp)
-	if err != nil {
-		return nil, errNotFound
-	}
-	if fi.IsDir() {
-		return nil, errIsDir
-	}
-	f, err := os.Open(fp)
+func openLog(ctx context.Context, fp string) (*logFile, error) {
+	f, fi, err := openLogHandle(fp)
 	if err != nil {
 		return nil, err
 	}
+	if fi.IsDir() {
+		f.Close()
+		return nil, errIsDir
+	}
+	fp = filepath.Clean(fp)
 	var magic [2]byte
 	n, _ := f.ReadAt(magic[:], 0)
-	return &logFile{path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
+	return &logFile{ctx: ctx, path: fp, info: fi, f: f, gz: n == 2 && magic[0] == 0x1f && magic[1] == 0x8b}, nil
 }
 
 func (lf *logFile) Close() {
@@ -111,14 +299,33 @@ func (lf *logFile) Close() {
 	lf.f.Close()
 }
 
+// ctxReader fails once ctx is cancelled, so scans stop when the client leaves.
+type ctxReader struct {
+	ctx  context.Context
+	slot *searchSlot
+	r    io.Reader
+}
+
+func (c ctxReader) Read(b []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c.slot != nil {
+		if err := c.slot.yield(c.ctx); err != nil {
+			return 0, err
+		}
+	}
+	return c.r.Read(b)
+}
+
 // reader returns a reader over the (uncompressed) content from byte `start`.
 // Gzip streams can't seek, so for them start must be 0.
 func (lf *logFile) reader(start int64) (*bufio.Reader, error) {
 	size := lf.info.Size()
 	if !lf.gz {
-		return bufio.NewReaderSize(io.NewSectionReader(lf.f, start, size-start), 64<<10), nil
+		return bufio.NewReaderSize(ctxReader{lf.ctx, lf.slot, io.NewSectionReader(lf.f, start, size-start)}, 64<<10), nil
 	}
-	zr, err := gzip.NewReader(io.NewSectionReader(lf.f, 0, size))
+	zr, err := gzip.NewReader(ctxReader{lf.ctx, lf.slot, io.NewSectionReader(lf.f, 0, size)})
 	if err != nil {
 		return nil, errors.New("cannot read gzip file: " + err.Error())
 	}
@@ -163,10 +370,13 @@ func (lf *logFile) countLines(upto int64) int {
 }
 
 // firstTimeAfter finds the first timestamped line starting after byte pos
-// (or at 0) within one probe window. Returns its timestamp and offset.
+// (or at 0) within one probe window. Returns its offset and the latest of the
+// next timestamps, so a table with old dates in a message can't mislead the search.
 func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.Time, int64, bool) {
 	k, _ := lf.f.ReadAt(buf, pos)
 	data := buf[:k]
+	var latest time.Time
+	first, found := int64(0), 0
 	i := 0
 	if pos > 0 {
 		j := bytes.IndexByte(data, '\n')
@@ -175,17 +385,23 @@ func (lf *logFile) firstTimeAfter(buf []byte, pos int64, parse tsParser) (time.T
 		}
 		i = j + 1
 	}
-	for i < len(data) {
+	for i < len(data) && found < maxProbeTimes {
 		end := bytes.IndexByte(data[i:], '\n')
 		if end < 0 {
 			break
 		}
 		if ts, ok := parse(data[i : i+end]); ok {
-			return ts, pos + int64(i), true
+			if found == 0 {
+				first = pos + int64(i)
+			}
+			found++
+			if ts.After(latest) {
+				latest = ts
+			}
 		}
 		i += end + 1
 	}
-	return time.Time{}, 0, false
+	return latest, first, found > 0
 }
 
 // seekTime binary-searches a plain (time-ordered) file for a line start at or
@@ -243,7 +459,8 @@ type lineScanner struct {
 	parse   tsParser
 	tr      timeRange
 	inRange bool
-	pastTo  bool // stopped because an entry at/after tr.to was reached
+	late    int  // entries at/after tr.to in a row
+	pastTo  bool // stopped because maxLateLines was reached
 	err     error
 
 	text    []byte // current line; valid until the next call
@@ -294,9 +511,16 @@ func (s *lineScanner) next() bool {
 		if s.parse != nil {
 			if ts, ok := s.parse(s.text); ok {
 				if !s.tr.to.IsZero() && !ts.Before(s.tr.to) {
-					s.pastTo = true
-					return false
+					// One late date can also be part of a message, or two threads
+					// logging out of order. Only a long run of them is the end.
+					s.inRange = false
+					if s.late++; s.late >= maxLateLines {
+						s.pastTo = true
+						return false
+					}
+					continue
 				}
+				s.late = 0
 				s.inRange = s.tr.from.IsZero() || !ts.Before(s.tr.from)
 			}
 		}
@@ -353,30 +577,37 @@ type ListResult struct {
 	Path      string     `json:"path"`
 	Entries   []APIEntry `json:"entries"`
 	Truncated bool       `json:"truncated,omitempty"`
+	Note      string     `json:"note,omitempty"`
 }
 
-// listLogs lists a directory. With recursive=true it walks the whole subtree
+// listLocalLogs lists a directory. With recursive=true it walks the whole subtree
 // and returns files only. With withTimes=true each file gets the timestamps of
 // its first and last log line, to find which (rotated) file covers a period.
-func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
-	dir, err := resolveLogPath(rel)
+func listLocalLogs(ctx context.Context, rel string, recursive, withTimes bool, access *Access) (*ListResult, error) {
+	canonRoot, dirAbs, err := resolveLocalAuthorized(rel, access, true)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(dir)
+	fsRoot := relRoot(canonRoot)
+	logRoot, err := openLogsRoot()
 	if err != nil {
-		return nil, errNotFound
+		return nil, err
+	}
+	defer logRoot.Close()
+	fi, err := logRoot.Stat(fsRoot)
+	if err != nil {
+		return nil, mapRootErr(err)
 	}
 	if !fi.IsDir() {
 		return nil, errors.New("path is a file, not a directory")
 	}
 
-	res := &ListResult{Path: relLogPath(dir), Entries: []APIEntry{}}
+	res := &ListResult{Path: relLogPath(dirAbs), Entries: []APIEntry{}}
 	timed := 0
-	add := func(abs string, info fs.FileInfo) {
+	add := func(abs string, info fs.FileInfo, displayName string) {
 		e := APIEntry{
 			Path:     relLogPath(abs),
-			Name:     info.Name(),
+			Name:     displayName,
 			Type:     "file",
 			Modified: info.ModTime().Format(tsLayout),
 		}
@@ -385,9 +616,11 @@ func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
 		} else {
 			e.Size = info.Size()
 			e.Compressed = strings.HasSuffix(info.Name(), ".gz")
-			if withTimes && timed < maxTimeSpanFiles {
+			if withTimes && timed == maxTimeSpanFiles {
+				res.Note = "first_time/last_time are only given for the first " + strconv.Itoa(maxTimeSpanFiles) + " files; list a smaller folder for the rest"
+			} else if withTimes {
 				timed++
-				if lf, err := openLog(abs); err == nil {
+				if lf, err := openLog(ctx, abs); err == nil {
 					if parse, err := lf.detectFormat(); err == nil {
 						first, last := lf.timeSpan(parse)
 						if !first.IsZero() {
@@ -405,32 +638,68 @@ func listLogs(rel string, recursive, withTimes bool) (*ListResult, error) {
 	}
 
 	if !recursive {
-		entries, err := os.ReadDir(dir)
+		entries, err := fs.ReadDir(logRoot.FS(), fsRoot)
 		if err != nil {
-			return nil, err
+			return nil, mapRootErr(err)
 		}
 		for _, d := range entries {
-			if info, err := d.Info(); err == nil {
-				add(filepath.Join(dir, d.Name()), info)
+			childLex := path.Join(fsRoot, d.Name())
+			childCanon, err := canonicalLocalRel(logRoot, childLex)
+			if err != nil {
+				continue
 			}
+			if !access.AllowsOrAncestor(localSource, childCanon) {
+				continue
+			}
+			info, err := logRoot.Stat(relRoot(childCanon))
+			if err != nil {
+				continue
+			}
+			if !info.IsDir() && !access.Allows(localSource, childCanon) {
+				continue
+			}
+			abs := filepath.Join(logsDir, filepath.FromSlash(childCanon))
+			add(abs, info, d.Name())
 		}
 		return res, nil
 	}
 
-	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	seen := map[string]bool{} // a symlink and its target are one file
+	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || d == nil {
 			return nil
 		}
+		canon, cerr := canonicalLocalRel(logRoot, p)
+		if cerr != nil {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if !access.AllowsOrAncestor(localSource, canon) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !access.Allows(localSource, canon) || seen[canon] {
+			return nil
+		}
+		seen[canon] = true
 		if len(res.Entries) >= maxListEntries {
 			res.Truncated = true
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
-		if info, err := d.Info(); err == nil {
-			add(path, info)
+		if info, err := logRoot.Stat(relRoot(canon)); err == nil && !info.IsDir() {
+			abs := filepath.Join(logsDir, filepath.FromSlash(canon))
+			add(abs, info, path.Base(canon))
 		}
 		return nil
 	})
-	return res, nil
+	return res, ctx.Err()
 }
 
 // ── Reading ──────────────────────────────────────────────────────────────────
@@ -481,23 +750,23 @@ func trimLine(b []byte) string {
 	return string(b)
 }
 
-// readLog returns lines from a file:
+// readLocalLog returns lines from a file:
 //   - tail > 0: the last N lines (of the file, or of the from/to range)
 //   - from/to:  entries in that time range, limit per call, continue via cursor
 //   - otherwise `limit` lines starting at 1-based line `offset`
-func readLog(rel string, o ReadOptions) (*ReadResult, error) {
-	fp, err := resolveLogPath(rel)
+func readLocalLog(ctx context.Context, rel string, o ReadOptions, access *Access) (*ReadResult, error) {
+	canonRel, fp, err := resolveLocalAuthorized(rel, access, false)
 	if err != nil {
 		return nil, err
 	}
-	lf, err := openLog(fp)
+	lf, err := openLog(ctx, fp)
 	if err != nil {
 		return nil, err
 	}
 	defer lf.Close()
 
 	res := &ReadResult{
-		Path:       relLogPath(fp),
+		Path:       canonRel,
 		Size:       lf.info.Size(),
 		Modified:   lf.info.ModTime().Format(tsLayout),
 		Compressed: lf.gz,
@@ -540,14 +809,21 @@ func readLog(rel string, o ReadOptions) (*ReadResult, error) {
 	if o.Tail > 0 {
 		tail := clampLimit(o.Tail, defaultReadLines, maxReadLines)
 		ring := make([]LogLine, 0, tail)
+		size, cut := 0, false
 		for sc.next() {
 			if sc.lineOff < skipBefore {
 				continue
 			}
-			if len(ring) == tail {
+			ring = append(ring, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+			size += len(ring[len(ring)-1].Text)
+			for len(ring) > tail || size > maxResultBytes {
+				cut = len(ring) <= tail
+				size -= len(ring[0].Text)
 				ring = ring[1:]
 			}
-			ring = append(ring, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+		}
+		if cut {
+			res.Note = strings.TrimSpace(res.Note + " long lines: only the last " + strconv.Itoa(len(ring)) + " fit in one reply")
 		}
 		res.Lines = ring
 	} else {
@@ -556,16 +832,18 @@ func readLog(rel string, o ReadOptions) (*ReadResult, error) {
 		if parse == nil && o.Cursor == 0 && o.Offset > 1 {
 			offset = o.Offset
 		}
+		size := 0
 		for sc.next() {
 			if sc.lineOff < skipBefore || (sc.lineN > 0 && sc.lineN < offset) {
 				continue
 			}
-			if len(res.Lines) == limit {
+			if len(res.Lines) == limit || size >= maxResultBytes {
 				res.HasMore = true
 				res.NextCursor = sc.lineOff
 				break
 			}
 			res.Lines = append(res.Lines, LogLine{N: sc.lineN, Text: trimLine(sc.text)})
+			size += len(res.Lines[len(res.Lines)-1].Text)
 		}
 	}
 
@@ -604,14 +882,28 @@ type SearchMatch struct {
 	After  []LogLine `json:"after,omitempty"`
 }
 
+// size is the amount of log text in the match.
+func (m SearchMatch) size() int {
+	n := len(m.Text)
+	for _, l := range m.Before {
+		n += len(l.Text)
+	}
+	for _, l := range m.After {
+		n += len(l.Text)
+	}
+	return n
+}
+
 type SearchResult struct {
-	Query        string        `json:"query"`
-	Path         string        `json:"path"`
-	Range        *RangeView    `json:"range,omitempty"`
-	FilesScanned int           `json:"files_scanned"`
-	FilesSkipped int           `json:"files_skipped,omitempty"` // time filter: no timestamps or too old
-	Matches      []SearchMatch `json:"matches"`
-	Truncated    bool          `json:"truncated"` // stopped early at the match/file limit
+	Query           string        `json:"query"`
+	Path            string        `json:"path"`
+	Range           *RangeView    `json:"range,omitempty"`
+	FilesScanned    int           `json:"files_scanned"`
+	FilesSkipped    int           `json:"files_skipped,omitempty"`    // time filter: no timestamps or too old
+	FilesUnreadable int           `json:"files_unreadable,omitempty"` // no permission or damaged: results are incomplete
+	Matches         []SearchMatch `json:"matches"`
+	Note            string        `json:"note,omitempty"`
+	Truncated       bool          `json:"truncated"` // stopped early at the match/file limit
 }
 
 type SearchOptions struct {
@@ -624,39 +916,103 @@ type SearchOptions struct {
 	From, To      string // optional time range
 }
 
-// searchLogs greps a file, or every file under a directory, for a keyword or
+// searchSlots limits how many searches scan files at once, so a burst of big
+// searches can't take all CPU time. Others wait in line for a free slot.
+var searchSlots = newFairSlots(max(2, runtime.GOMAXPROCS(0)))
+
+// searchTurn is how long a search keeps its slot before it lines up again, so
+// small searches don't wait for big ones to finish. A variable for tests.
+var searchTurn = time.Second
+
+type searchSlot struct {
+	user  string
+	held  bool
+	since time.Time
+}
+
+func (s *searchSlot) take(ctx context.Context) error {
+	if err := searchSlots.take(ctx, s.user); err != nil {
+		return err
+	}
+	s.held, s.since = true, time.Now()
+	return nil
+}
+
+func (s *searchSlot) release() {
+	if s.held {
+		searchSlots.release(s.user)
+		s.held = false
+	}
+}
+
+func (s *searchSlot) yield(ctx context.Context) error {
+	if time.Since(s.since) < searchTurn {
+		return nil
+	}
+	s.release()
+	return s.take(ctx)
+}
+
+// matcher returns the line test for a search. Short patterns such as
+// "(a?){1000}" repeated can expand to gigabytes, so size is limited twice. A match
+// can't be interrupted, so big patterns only get the first maxLine bytes of a line.
+func matcher(opt SearchOptions) (match func([]byte) bool, maxLine int, err error) {
+	if len(opt.Query) > maxQueryBytes {
+		return nil, 0, fmt.Errorf("query is too long (at most %d bytes)", maxQueryBytes)
+	}
+	if !opt.Regex && opt.CaseSensitive {
+		q := []byte(opt.Query)
+		return func(s []byte) bool { return bytes.Contains(s, q) }, maxScanLineBytes, nil
+	}
+	pat := opt.Query
+	if !opt.Regex {
+		pat = regexp.QuoteMeta(pat)
+	}
+	if !opt.CaseSensitive {
+		pat = "(?i)" + pat
+	}
+	tree, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return nil, 0, errors.New("invalid query: " + err.Error())
+	}
+	prog, err := syntax.Compile(tree.Simplify())
+	if err != nil {
+		return nil, 0, errors.New("invalid query: " + err.Error())
+	}
+	if len(prog.Inst) > maxRegexSize {
+		return nil, 0, errors.New("regex is too complex; use fewer or smaller {n,m} repeats")
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, 0, errors.New("invalid query: " + err.Error())
+	}
+	return re.Match, maxMatchSteps / len(prog.Inst), nil
+}
+
+// searchLocalLogs greps a file, or every file under a directory, for a keyword or
 // regex, optionally only within a time range.
-func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
+func searchLocalLogs(ctx context.Context, rel string, opt SearchOptions, access *Access) (*SearchResult, error) {
 	if opt.Query == "" {
 		return nil, errors.New("query is required")
 	}
-	root, err := resolveLogPath(rel)
+	canonRoot, rootAbs, err := resolveLocalAuthorized(rel, access, true)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(root)
+	fsRoot := relRoot(canonRoot)
+	logRoot, err := openLogsRoot()
 	if err != nil {
-		return nil, errNotFound
+		return nil, err
+	}
+	defer logRoot.Close()
+	fi, err := logRoot.Stat(fsRoot)
+	if err != nil {
+		return nil, mapRootErr(err)
+	}
+	if !fi.IsDir() && !access.Allows(localSource, canonRoot) {
+		return nil, errOutside
 	}
 
-	var match func([]byte) bool
-	if opt.Regex {
-		pat := opt.Query
-		if !opt.CaseSensitive {
-			pat = "(?i)" + pat
-		}
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return nil, errors.New("invalid regex: " + err.Error())
-		}
-		match = re.Match
-	} else if opt.CaseSensitive {
-		q := []byte(opt.Query)
-		match = func(s []byte) bool { return bytes.Contains(s, q) }
-	} else {
-		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(opt.Query))
-		match = re.Match
-	}
 	if opt.FileGlob != "" {
 		if _, err := filepath.Match(opt.FileGlob, ""); err != nil {
 			return nil, errors.New("invalid file_glob: " + err.Error())
@@ -670,16 +1026,32 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 	limit := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
 	ctxN := min(max(opt.Context, 0), maxContextLines)
 
-	res := &SearchResult{Query: opt.Query, Path: relLogPath(root), Matches: []SearchMatch{}}
+	slot := &searchSlot{user: userKey(ctx)}
+	if err := slot.take(ctx); err != nil {
+		return nil, err
+	}
+	defer slot.release()
+	// Compiled while holding a slot: a big pattern takes a lot of memory.
+	match, maxLine, err := matcher(opt)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &SearchResult{Query: opt.Query, Path: canonRoot, Matches: []SearchMatch{}}
 	if tr.active() {
 		res.Range = tr.view()
 	}
 
+	size := 0 // log text collected so far
 	scanFile := func(path string, single bool) error {
-		lf, err := openLog(path)
+		if err := slot.yield(ctx); err != nil { // files can be skipped without reading much
+			return err
+		}
+		lf, err := openLog(ctx, path)
 		if err != nil {
 			return err
 		}
+		lf.slot = slot
 		defer lf.Close()
 		var parse tsParser
 		if tr.active() {
@@ -697,10 +1069,7 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 		}
 		sc, err := openScanner(lf, parse, tr, 0)
 		if err != nil {
-			if single {
-				return err
-			}
-			return nil
+			return err
 		}
 		res.FilesScanned++
 		relp := relLogPath(path)
@@ -717,16 +1086,36 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 			for _, i := range pending {
 				m := &res.Matches[i]
 				m.After = append(m.After, ll)
+				size += len(ll.Text)
 				if len(m.After) < ctxN {
 					kept = append(kept, i)
 				}
 			}
 			pending = kept
-
-			if match(sc.text) {
-				if len(res.Matches) >= limit {
-					res.Truncated = true
+			if res.Truncated {
+				if len(pending) == 0 || size >= maxResultBytes {
 					return nil
+				}
+				continue // only complete the context of earlier matches
+			}
+
+			text := sc.text
+			if len(text) > maxLine {
+				text = text[:maxLine]
+				res.Note = fmt.Sprintf("complex query: only the first %d KB of very long lines were searched", maxLine>>10)
+			}
+			if maxLine < maxScanLineBytes {
+				if err := slot.yield(ctx); err != nil { // reading alone is too rare a chance
+					return err
+				}
+			}
+			if match(text) {
+				if len(res.Matches) >= limit || size >= maxResultBytes {
+					res.Truncated = true
+					if len(pending) == 0 || size >= maxResultBytes {
+						return nil
+					}
+					continue
 				}
 				if !needText {
 					ll.Text = trimLine(sc.text)
@@ -736,6 +1125,7 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 					m.Before = append([]LogLine(nil), before...)
 				}
 				res.Matches = append(res.Matches, m)
+				size += m.size()
 				if ctxN > 0 {
 					pending = append(pending, len(res.Matches)-1)
 				}
@@ -747,34 +1137,65 @@ func searchLogs(rel string, opt SearchOptions) (*SearchResult, error) {
 				}
 			}
 		}
+		if sc.err != nil {
+			res.FilesUnreadable++ // damaged, for example a cut-off .gz
+		}
 		return nil
 	}
 
 	if !fi.IsDir() {
-		if err := scanFile(root, true); err != nil {
+		if err := scanFile(rootAbs, true); err != nil {
 			return nil, err
 		}
-		return res, nil
+		return res, ctx.Err()
 	}
 
-	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	seen := map[string]bool{} // a symlink and its target are one file
+	fs.WalkDir(logRoot.FS(), fsRoot, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || d == nil {
+			if errors.Is(err, fs.ErrPermission) && access.Allows(localSource, p) {
+				res.FilesUnreadable++ // a whole folder
+			}
 			return nil
 		}
+		canon, cerr := canonicalLocalRel(logRoot, p)
+		if cerr != nil {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if !access.AllowsOrAncestor(localSource, canon) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !access.Allows(localSource, canon) || seen[canon] {
+			return nil
+		}
+		seen[canon] = true
 		if res.Truncated {
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
 		if opt.FileGlob != "" {
-			if ok, _ := filepath.Match(opt.FileGlob, d.Name()); !ok {
+			if ok, _ := filepath.Match(opt.FileGlob, path.Base(canon)); !ok {
 				return nil
 			}
 		}
 		if res.FilesScanned >= maxSearchFiles {
 			res.Truncated = true
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
-		scanFile(path, false)
+		abs := filepath.Join(logsDir, filepath.FromSlash(canon))
+		// Symlinks to folders, pipes and files deleted meanwhile are no problem.
+		if err := scanFile(abs, false); err != nil && !errors.Is(err, errIsDir) && !errors.Is(err, errNotFile) && !errors.Is(err, errNotFound) {
+			res.FilesUnreadable++
+		}
 		return nil
 	})
-	return res, nil
+	return res, ctx.Err()
 }

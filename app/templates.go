@@ -141,7 +141,7 @@ var browserTmpl = template.Must(template.New("browser").Parse(`<!DOCTYPE html>
     <div class="status-bar">
       <div class="dot"></div>
       <span>{{.Count}} item{{if ne .Count 1}}s{{end}}</span>
-      &nbsp;·&nbsp;<span class="tag">/app/logs{{if .SubPath}}/{{.SubPath}}{{end}}</span>
+      &nbsp;·&nbsp;<span class="tag">{{.DisplayPath}}</span>
     </div>
 
     {{if .Entries}}
@@ -181,8 +181,8 @@ var browserTmpl = template.Must(template.New("browser").Parse(`<!DOCTYPE html>
         <div class="file-size">{{.Size}}</div>
         <div class="file-modified">{{.Modified}}</div>
         <div class="actions">
-          <a class="view-btn" href="{{.ViewURL}}">≡ View</a>
-          <a class="tail-btn" href="{{.TailURL}}">⊞ Tail</a>
+          {{if .ViewURL}}<a class="view-btn" href="{{.ViewURL}}">≡ View</a>
+          <a class="tail-btn" href="{{.TailURL}}">⊞ Tail</a>{{end}}
           <a class="download-btn" href="{{.DownloadURL}}">↓ Download</a>
         </div>
       </div>
@@ -390,11 +390,11 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
       flushPending = false;
       if (!lineBuffer.length) return;
 
+      emptyMsg.style.display = 'none';
       const frag = document.createDocumentFragment();
       const toRemove = [];
 
       lineBuffer.forEach(text => {
-        if (lineCount === 0) emptyMsg.style.display = 'none';
         const el = document.createElement('div');
         styleEl(el, text);
         if (searchQuery && text.toLowerCase().includes(searchQuery.toLowerCase())) matchCount++;
@@ -417,6 +417,10 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
 
     function appendLine(text) {
       lineBuffer.push(text);
+      if (lineBuffer.length > MAX_LINES) { // hidden tab: no frames, so lines pile up
+        lineBuffer.shift();
+        lineCount++;
+      }
       if (!flushPending) {
         flushPending = true;
         requestAnimationFrame(flushLines);
@@ -424,7 +428,7 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
     }
 
     const BACKLOG = 200;   // lines replayed when the page opens
-    let lastId = null;     // byte offset of the last line received (SSE id)
+    let lastId = null;     // resume point after the last line received (SSE id)
 
     function startStream(params) {
       if (es) es.close();
@@ -437,16 +441,23 @@ var tailTmpl = template.Must(template.New("tail").Parse(`<!DOCTYPE html>
         for (let i = 0; i < lines.length; i++) appendLine(lines[i]);
       };
       es.addEventListener('ready', (e) => { lastId = e.lastEventId; });
+      es.addEventListener('expired', () => { es.close(); location.reload(); });
       es.addEventListener('rotated', (e) => {
         lastId = e.lastEventId;
         appendLine('──── log file ' + e.data + ' — following new content ────');
+      });
+      es.addEventListener('skipped', () => {
+        appendLine('──── too much was written while disconnected — some lines are not shown ────');
       });
       // EventSource retries by itself (resuming via Last-Event-ID); only
       // rebuild it if the browser gave up, resuming from the last offset.
       es.onerror = () => {
         setStatus(false);
-        setTimeout(() => {
+        setTimeout(async () => {
           if (es.readyState === EventSource.CLOSED) {
+            // A redirect means the session is over: reload to get the login page.
+            const page = await fetch(location.href, {method: 'HEAD', redirect: 'manual'}).catch(() => null);
+            if (page && page.type === 'opaqueredirect') { location.reload(); return; }
             startStream(lastId !== null ? '?since=' + encodeURIComponent(lastId) : '?n=' + BACKLOG);
           }
         }, 2000);
@@ -572,13 +583,13 @@ var viewerTmpl = template.Must(template.New("viewer").Parse(`<!DOCTYPE html>
   </div>
 
   <div class="statusbar">
-    <span id="line-info">{{.LineCount}} lines</span>
+    <span id="line-info"></span>
     <span>{{.FilePath}}</span>
   </div>
 
   <script>
     const rawContent = {{.ContentJSON}};
-    const lines = rawContent.split('\n');
+    const lines = rawContent.replace(/\r\n/g, '\n').split('\n');
     if (lines.length && lines[lines.length-1] === '') lines.pop();
 
     const contentEl = document.getElementById('content');
