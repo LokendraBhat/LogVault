@@ -4,15 +4,6 @@ import "html/template"
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
-// Entry is a raw directory entry (used for intermediate processing).
-type Entry struct {
-	Name     string
-	IsDir    bool
-	Size     string
-	Modified string
-	RelPath  string
-}
-
 // Crumb represents one segment in the breadcrumb navigation trail.
 type Crumb struct {
 	Name   string
@@ -38,7 +29,6 @@ type ViewPageData struct {
 	FileName     string
 	FilePath     string
 	ContentJSON  template.JS
-	LineCount    int
 	Truncated    bool
 	DownloadURL  string
 	BrowseURL    string
@@ -52,10 +42,10 @@ type PageData struct {
 	Entries      []EntryView
 	Count        int
 	SubPath      string
+	DisplayPath  string // full path shown to the user
 	ParentURL    string
 	BrowseRoot   string
 	Crumbs       []Crumb
-	Port         string
 	AuthEnabled  bool
 	LogoutAction string
 	LogoURL      string

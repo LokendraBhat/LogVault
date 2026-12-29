@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -34,6 +35,26 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// pageURL returns the URL of an app page (such as "/view/") for a log path,
+// escaping characters like # and ? in file names.
+func pageURL(page, logPath string) string {
+	return (&url.URL{Path: p(page + logPath)}).EscapedPath()
+}
+
+// envBool reads an on/off environment variable; unset means off.
+func envBool(key string) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid %s %q: use true or false\n", key, v)
+		os.Exit(1)
+	}
+	return b
+}
+
 // p returns an absolute URL path with the basePath prefix applied.
 func p(path string) string {
 	if basePath == "" {
@@ -42,18 +63,47 @@ func p(path string) string {
 	return basePath + path
 }
 
+// listenAndServe runs the server with timeouts that drop stalled clients. There
+// is no write timeout because live tails stay open.
+func listenAndServe(addr string, h http.Handler) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return srv.ListenAndServe()
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 func main() {
-	// Self-check mode: exec-form healthcheck for the shell-less scratch image.
-	// `docker exec` can't run `wget`/`sh` there, so the binary checks itself.
-	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
-		runHealthCheck()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "agent":
+			runAgent()
+			return
+		case "hash-password":
+			runHashPassword()
+			return
+		case "new-token":
+			runNewToken()
+			return
+		}
 	}
 
 	port := getEnv("PORT", "8080")
 	logsDir = getEnv("LOGS_DIR", logsDir)
+
+	if sf := os.Getenv("SOURCES_FILE"); sf != "" {
+		if err := loadSourcesConfig(sf); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid SOURCES_FILE: %v\n", err)
+			os.Exit(1)
+		}
+		if len(remoteSourceOrder) > 0 {
+			fmt.Printf("Remote sources: %s\n", strings.Join(remoteSourceOrder, ", "))
+		}
+	}
 
 	// Normalise BASE_PATH: always no trailing slash, must start with / if set.
 	bp := os.Getenv("BASE_PATH")
@@ -84,25 +134,48 @@ func main() {
 		}
 	}
 
-	user := os.Getenv("AUTH_USER")
-	pass := os.Getenv("AUTH_PASSWORD")
-	if user != "" && pass != "" {
-		auth = authConfig{enabled: true, username: user, password: pass}
-		fmt.Println("Auth enabled — login page active")
+	if rbacFile := os.Getenv("RBAC_FILE"); rbacFile != "" {
+		if err := loadRBAC(rbacFile); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid RBAC_FILE: %v\n", err)
+			os.Exit(1)
+		}
+		authModeCurrent = authModeRBAC
+		auth = authConfig{enabled: true}
+		apiToken = ""
+		if os.Getenv("AUTH_USER") != "" || os.Getenv("AUTH_PASSWORD") != "" || os.Getenv("API_TOKEN") != "" {
+			fmt.Println("RBAC_FILE set — ignoring AUTH_USER, AUTH_PASSWORD, and API_TOKEN")
+		}
+		fmt.Printf("RBAC enabled — %d users loaded\n", len(rbac.users))
+		for _, w := range localGrantWarnings() {
+			fmt.Println("Warning: " + w)
+		}
 	} else {
-		fmt.Println("Auth disabled — set AUTH_USER and AUTH_PASSWORD to enable")
+		var err error
+		if auth, err = legacyAuth(os.Getenv("AUTH_USER"), os.Getenv("AUTH_PASSWORD")); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid login settings: %v\n", err)
+			os.Exit(1)
+		}
+		if auth.enabled {
+			authModeCurrent = authModeLegacy
+			fmt.Println("Auth enabled — login page active")
+		} else {
+			authModeCurrent = authModeOpen
+			fmt.Println("Auth disabled — set AUTH_USER and AUTH_PASSWORD to enable")
+		}
+
+		apiToken = os.Getenv("API_TOKEN")
+		switch {
+		case apiToken != "":
+			fmt.Println("API/MCP enabled — bearer token required (API_TOKEN)")
+		case auth.enabled:
+			fmt.Println("API/MCP enabled — browser session only; set API_TOKEN for AI/script access")
+		default:
+			fmt.Println("API/MCP enabled — no auth (set API_TOKEN to require a bearer token)")
+		}
 	}
 
-	apiToken = os.Getenv("API_TOKEN")
-	switch {
-	case apiToken != "":
-		fmt.Println("API/MCP enabled — bearer token required (API_TOKEN)")
-	case auth.enabled:
-		fmt.Println("API/MCP enabled — browser session only; set API_TOKEN for AI/script access")
-	default:
-		fmt.Println("API/MCP enabled — no auth (set API_TOKEN to require a bearer token)")
-	}
-
+	trustProxy = envBool("TRUST_PROXY")
+	cookieSecure = envBool("COOKIE_SECURE")
 	if v := os.Getenv("MAX_LOGIN_ATTEMPTS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxLoginAttempts = n
@@ -152,34 +225,11 @@ func main() {
 	mux.HandleFunc(p("/api/read"), requireAPIAuth(apiReadHandler))
 	mux.HandleFunc(p("/api/search"), requireAPIAuth(apiSearchHandler))
 	mux.HandleFunc(p("/mcp"), requireAPIAuth(mcpHandler))
-	mux.HandleFunc(p("/health"), healthHandler)
 	mux.HandleFunc(p("/logo"), logoHandler)
 
 	fmt.Printf("LogVault running on :%s — serving %s\n", port, logsDir)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	if err := listenAndServe(":"+port, mux); err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-// runHealthCheck GETs its own /health endpoint and exits 0/1 accordingly.
-// Invoked as `/logvault -healthcheck` from HEALTHCHECK, since the scratch
-// image has no shell or wget for the usual CMD-SHELL form.
-func runHealthCheck() {
-	port := getEnv("PORT", "8080")
-	bp := strings.TrimRight(os.Getenv("BASE_PATH"), "/")
-	if bp != "" && !strings.HasPrefix(bp, "/") {
-		bp = "/" + bp
-	}
-	url := fmt.Sprintf("http://127.0.0.1:%s%s/health", port, bp)
-
-	client := http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		os.Exit(1)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
 		os.Exit(1)
 	}
 }

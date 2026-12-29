@@ -1,13 +1,40 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"os"
-	"sort"
+	"net/http"
 	"strings"
 )
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// httpLogError writes the standard error response for a log path failure.
+func httpLogError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, errOutside):
+		http.Error(w, "Access denied", http.StatusForbidden)
+	case errors.Is(err, errNoPerm):
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, errRemoteTimeout):
+		http.Error(w, err.Error(), http.StatusGatewayTimeout)
+	case errors.Is(err, errRemoteUnavailable):
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// resolveUI resolves a URL-supplied relative log path, checks RBAC access
+// against the canonical target, and writes the error response on failure.
+func resolveUI(w http.ResponseWriter, r *http.Request, name string) (string, bool) {
+	_, fp, err := resolveLocalAuthorized(name, accessFromRequest(r), false)
+	if err != nil {
+		httpLogError(w, r, err)
+		return "", false
+	}
+	return fp, true
+}
 
 func formatSize(bytes int64) string {
 	switch {
@@ -22,48 +49,6 @@ func formatSize(bytes int64) string {
 	}
 }
 
-// listDir reads dir and returns a sorted slice of EntryView.
-// relBase is the path relative to logsDir (used to build URLs).
-func listDir(dir string, relBase string) ([]EntryView, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var result []EntryView
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		rel := e.Name()
-		if relBase != "" {
-			rel = relBase + "/" + e.Name()
-		}
-		ev := EntryView{
-			Name:     e.Name(),
-			IsDir:    e.IsDir(),
-			Modified: info.ModTime().Format("2006-01-02 15:04"),
-		}
-		if e.IsDir() {
-			ev.BrowseURL = p("/browse/" + rel)
-		} else {
-			ev.Size = formatSize(info.Size())
-			ev.SizeBytes = info.Size()
-			ev.DownloadURL = p("/download/" + rel)
-			ev.TailURL = p("/tail/" + rel)
-			ev.ViewURL = p("/view/" + rel)
-		}
-		result = append(result, ev)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].IsDir != result[j].IsDir {
-			return result[i].IsDir
-		}
-		return strings.ToLower(result[i].Name) < strings.ToLower(result[j].Name)
-	})
-	return result, nil
-}
-
 // buildCrumbs builds the breadcrumb trail for a given subPath.
 func buildCrumbs(subPath string) []Crumb {
 	if subPath == "" {
@@ -74,7 +59,7 @@ func buildCrumbs(subPath string) []Crumb {
 	for i, part := range parts {
 		crumbs[i] = Crumb{
 			Name:   part,
-			URL:    p("/browse/" + strings.Join(parts[:i+1], "/")),
+			URL:    pageURL("/browse/", strings.Join(parts[:i+1], "/")),
 			IsLast: i == len(parts)-1,
 		}
 	}
@@ -87,7 +72,7 @@ func parentURL(subPath string) string {
 	if idx < 0 {
 		return p("/browse/")
 	}
-	return p("/browse/" + subPath[:idx])
+	return pageURL("/browse/", subPath[:idx])
 }
 
 // browseURLFromFilePath returns the browse URL for the directory containing
@@ -97,5 +82,5 @@ func browseURLFromFilePath(name string) string {
 	if idx < 0 {
 		return p("/browse/")
 	}
-	return p("/browse/" + name[:idx])
+	return pageURL("/browse/", name[:idx])
 }

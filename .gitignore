@@ -5,6 +5,10 @@ logvault
 # Docker
 .env
 
+# Secrets (RBAC_FILE, SOURCES_FILE)
+rbac.json
+sources.json
+
 # OS
 .DS_Store
 Thumbs.db

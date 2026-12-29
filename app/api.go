@@ -24,30 +24,40 @@ import (
 // apiToken, if set, is the bearer token accepted by /api/* and /mcp.
 var apiToken string
 
-// apiAuthorized reports whether r may use the API / MCP endpoints.
-func apiAuthorized(r *http.Request) bool {
-	if apiToken != "" {
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			got := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-			if subtle.ConstantTimeCompare([]byte(got), []byte(apiToken)) == 1 {
-				return true
-			}
+// apiAuthorized returns the request principal, or nil if r may not use the
+// API / MCP endpoints.
+func apiAuthorized(r *http.Request) *principal {
+	bearer := ""
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		bearer = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	if authModeCurrent == authModeRBAC {
+		if u := rbac.tokenUser(bearer); u != nil {
+			return &principal{name: u.name, access: u.access}
+		}
+	} else if apiToken != "" {
+		if subtle.ConstantTimeCompare([]byte(bearer), []byte(apiToken)) == 1 {
+			return &principal{name: "api", access: allowAllAccess}
+		}
+		if authModeCurrent == authModeOpen {
+			return nil // no login exists, so the token is the only way in
 		}
 	}
-	if auth.enabled {
-		return validSession(sessionToken(r))
-	}
-	// No login and no token configured: the API is as open as the UI.
-	return apiToken == ""
+	return sessionPrincipal(r)
 }
 
 func requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !apiAuthorized(r) {
+		p := apiAuthorized(r)
+		if p == nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="logvault"`)
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized: send Authorization: Bearer <API_TOKEN>")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized: send Authorization: Bearer <token>")
 			return
 		}
+		if authModeCurrent != authModeRBAC {
+			p.client = clientAddr(r)
+		}
+		r = r.WithContext(withPrincipal(r.Context(), p))
 		next(w, r)
 	}
 }
@@ -68,10 +78,14 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 // logErrStatus maps log-access errors to HTTP status codes.
 func logErrStatus(err error) int {
 	switch {
-	case errors.Is(err, errOutside):
+	case errors.Is(err, errOutside), errors.Is(err, errNoPerm):
 		return http.StatusForbidden
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errRemoteTimeout):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, errRemoteUnavailable):
+		return http.StatusBadGateway
 	default:
 		return http.StatusBadRequest
 	}
@@ -101,7 +115,7 @@ func apiFilesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	res, err := listLogs(q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"))
+	res, err := listLogs(r.Context(), q.Get("path"), qBool(q, "recursive"), qBool(q, "time_range"))
 	if err != nil {
 		writeJSONError(w, logErrStatus(err), err.Error())
 		return
@@ -119,7 +133,7 @@ func apiReadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
-	res, err := readLog(q.Get("path"), ReadOptions{
+	res, err := readLog(r.Context(), q.Get("path"), ReadOptions{
 		Offset: qInt(q, "offset"),
 		Limit:  qInt(q, "limit"),
 		Tail:   qInt(q, "tail"),
@@ -139,7 +153,7 @@ func apiSearchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	res, err := searchLogs(q.Get("path"), SearchOptions{
+	res, err := searchLogs(r.Context(), q.Get("path"), SearchOptions{
 		Query:         q.Get("q"),
 		Regex:         qBool(q, "regex"),
 		CaseSensitive: qBool(q, "case_sensitive"),

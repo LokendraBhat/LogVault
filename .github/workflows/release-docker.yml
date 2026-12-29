@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-and-push:
-    if: github.event.release.target_commitish == 'main'
+    if: github.event.release.target_commitish == github.event.repository.default_branch
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,12 +37,14 @@ jobs:
           images: ghcr.io/${{ steps.vars.outputs.owner }}/logvault
           tags: |
             type=raw,value=${{ github.event.release.tag_name }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
 
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ github.event.release.tag_name }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
