@@ -326,6 +326,7 @@ docker run --rm ghcr.io/tspry/logvault:latest new-token
 
 - Effective grants are `user.allow` plus all listed groups' `allow`.
 - Grant forms: `"*"` (everything), `"source:*"` (whole source), `"source:/folder"` (folder subtree). `local` is the local log root; remote agent IDs come from `SOURCES_FILE`. Prefix matching is folder-boundary aware (`/api` does not match `/api2`), and folder names may contain spaces.
+- A folder grant may end in `*` to match every file or folder whose name starts that way, including ones created later: `"source:/pods/shop_web-*"` covers `/pods/shop_web-1` and `/pods/shop_web-2`, not `/pods/shop_db-1`. The `*` only works at the end and doesn't match across a `/`. Useful for Kubernetes pod logs, whose folder names change with every new pod.
 - Missing grants mean no access (deny by default). Users without grants see nothing.
 - Granting a folder that is itself a symlink does not work; grant its target instead. Startup prints a warning for granted local folders that are symlinks or don't exist.
 - Keep `rbac.json` and `sources.json` out of git (this repo's `.gitignore` covers both). Changes require a container restart; in-memory sessions reset. Invalid or unknown config fails startup.

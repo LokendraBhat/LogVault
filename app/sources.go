@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -204,8 +205,12 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 		qualifyListResult(source, res)
 		return res, nil
 	}
+	access, wild, err := expandWildcards(ctx, access, source, rel)
+	if err != nil {
+		return nil, err
+	}
 	prefixes := access.PrefixesUnder(source, rel)
-	if len(prefixes) == 0 {
+	if len(prefixes) == 0 && !wild {
 		return nil, errOutside
 	}
 	if recursive {
@@ -295,6 +300,45 @@ func listSourceLogs(ctx context.Context, source, rel string, recursive, withTime
 	return res, nil
 }
 
+// expandWildcards adds the remote folders that currently match the wildcard
+// grants below rel to a copy of access. wild tells whether there are such
+// grants: with no match right now, the folder is empty rather than forbidden.
+func expandWildcards(ctx context.Context, access *Access, source, rel string) (_ *Access, wild bool, err error) {
+	rel, err = cleanRelPath(rel)
+	if err != nil {
+		return nil, false, errOutside
+	}
+	found := slices.Clone(access.Prefixes[source])
+	listed := map[string]*ListResult{}
+	for _, w := range access.Wildcards[source] {
+		if rel != "" && !strings.HasPrefix(w, rel+"/") {
+			continue
+		}
+		wild = true
+		parent := w[:max(strings.LastIndexByte(w, '/'), 0)]
+		res, ok := listed[parent]
+		if !ok {
+			res, err = remoteList(ctx, source, parent, false, false, parent)
+			if err != nil && !unusableGrant(err) {
+				return nil, false, err
+			}
+			listed[parent] = res
+		}
+		if res == nil {
+			continue
+		}
+		for _, e := range res.Entries {
+			if root, ok := wildcardRoot(w, e.Path); ok && root == e.Path {
+				found = append(found, root)
+			}
+		}
+	}
+	if !wild {
+		return access, false, nil
+	}
+	return &Access{Prefixes: map[string][]string{source: found}}, true, nil
+}
+
 // unusableGrant reports a granted remote folder that is missing, unreadable or a symlink.
 // It must not hide results from the user's other folders.
 func unusableGrant(err error) bool {
@@ -351,8 +395,12 @@ func searchSourceLogs(ctx context.Context, source, rel string, opt SearchOptions
 	if err != nil {
 		return nil, errOutside
 	}
+	access, wild, err := expandWildcards(ctx, access, source, cleanRel)
+	if err != nil {
+		return nil, err
+	}
 	prefixes := access.PrefixesUnder(source, cleanRel)
-	if len(prefixes) == 0 {
+	if len(prefixes) == 0 && !wild {
 		return nil, errOutside
 	}
 	desired := clampLimit(opt.Limit, defaultMatches, maxSearchMatches)
