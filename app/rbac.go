@@ -27,6 +27,19 @@ type Access struct {
 	All       bool
 	SourceAll map[string]bool
 	Prefixes  map[string][]string
+	Wildcards map[string][]string // "folder/name-*" grants, stored without the "*"
+}
+
+// wildcardRoot returns the file or folder matched by a wildcard grant that rel
+// is or lies in. The "*" never matches across a "/".
+func wildcardRoot(w, rel string) (string, bool) {
+	if !strings.HasPrefix(rel, w) || rel == "" {
+		return "", false
+	}
+	if i := strings.IndexByte(rel[len(w):], '/'); i >= 0 {
+		return rel[:len(w)+i], true
+	}
+	return rel, true
 }
 
 var (
@@ -114,6 +127,11 @@ func (a *Access) Allows(source, rel string) bool {
 			return true
 		}
 	}
+	for _, w := range a.Wildcards[source] {
+		if _, ok := wildcardRoot(w, rel); ok {
+			return true
+		}
+	}
 	return false
 }
 
@@ -133,6 +151,11 @@ func (a *Access) AllowsOrAncestor(source, rel string) bool {
 			return true
 		}
 	}
+	for _, w := range a.Wildcards[source] {
+		if _, ok := wildcardRoot(w, rel); ok || rel == "" || strings.HasPrefix(w, rel+"/") {
+			return true
+		}
+	}
 	return false
 }
 
@@ -143,11 +166,12 @@ func (a *Access) HasSource(source string) bool {
 	if a.All || a.SourceAll[source] {
 		return true
 	}
-	return len(a.Prefixes[source]) > 0
+	return len(a.Prefixes[source]) > 0 || len(a.Wildcards[source]) > 0
 }
 
 // ScopeFor returns the longest granted prefix covering rel. An empty scope
-// means the whole source is allowed.
+// means the whole source is allowed. For a wildcard grant it is the matched
+// folder itself, so agents only ever see plain folder names.
 func (a *Access) ScopeFor(source, rel string) (string, bool) {
 	if a == nil {
 		return "", false
@@ -163,6 +187,11 @@ func (a *Access) ScopeFor(source, rel string) (string, bool) {
 	for _, p := range a.Prefixes[source] {
 		if (rel == p || strings.HasPrefix(rel, p+"/")) && (!ok || len(p) > len(best)) {
 			best, ok = p, true
+		}
+	}
+	for _, w := range a.Wildcards[source] {
+		if root, match := wildcardRoot(w, rel); match && (!ok || len(root) > len(best)) {
+			best, ok = root, true
 		}
 	}
 	return best, ok
@@ -216,6 +245,12 @@ func mergeAccess(dst *Access, src *Access) {
 			dst.Prefixes = map[string][]string{}
 		}
 		dst.Prefixes[s] = append(dst.Prefixes[s], ps...)
+	}
+	for s, ws := range src.Wildcards {
+		if dst.Wildcards == nil {
+			dst.Wildcards = map[string][]string{}
+		}
+		dst.Wildcards[s] = append(dst.Wildcards[s], ws...)
 	}
 }
 
@@ -317,7 +352,7 @@ func knownSource(id string) bool {
 }
 
 func parseGrants(raw []string) (*Access, error) {
-	acc := &Access{SourceAll: map[string]bool{}, Prefixes: map[string][]string{}}
+	acc := &Access{SourceAll: map[string]bool{}, Prefixes: map[string][]string{}, Wildcards: map[string][]string{}}
 	for _, g := range raw {
 		if g == "*" {
 			acc.All = true
@@ -335,13 +370,17 @@ func parseGrants(raw []string) (*Access, error) {
 			return nil, fmt.Errorf("invalid grant %q", g)
 		}
 		trimmed := strings.TrimPrefix(rest, "/")
-		if trimmed == "" || strings.HasSuffix(trimmed, "/") {
+		if trimmed == "" || trimmed == "*" || strings.HasSuffix(trimmed, "/") {
 			return nil, fmt.Errorf("invalid grant %q: use source:* for the whole source", g)
 		}
 		for _, seg := range strings.Split(trimmed, "/") {
 			if seg == "" || seg == "." || seg == ".." {
 				return nil, fmt.Errorf("invalid grant %q: bad path segment", g)
 			}
+		}
+		if w, ok := strings.CutSuffix(trimmed, "*"); ok {
+			acc.Wildcards[source] = append(acc.Wildcards[source], w)
+			continue
 		}
 		acc.Prefixes[source] = append(acc.Prefixes[source], trimmed)
 	}

@@ -476,6 +476,95 @@ func TestGrants(t *testing.T) {
 	}
 }
 
+// podLogs creates pod-style folders whose names share prefixes.
+func podLogs(t *testing.T) {
+	t.Helper()
+	writeLog(t, "pods/shop_web-1/web/0.log", "P-WEB1\n")
+	writeLog(t, "pods/shop_web-2/web/0.log", "P-WEB2\n")
+	writeLog(t, "pods/shop_db-1/db/0.log", "P-DB\n")
+	writeLog(t, "pods/other/0.log", "P-OTHER\n")
+	writeLog(t, "shop_web-9/0.log", "P-OUTSIDE\n")
+	os.Symlink("shop_db-1", filepath.Join(logsDir, "pods/shop_web-link"))
+}
+
+// checkPodAccess checks that only the shop_web-* pods under root can be seen.
+func checkPodAccess(t *testing.T, s, root string) {
+	t.Helper()
+	for path, code := range map[string]int{
+		"pods/shop_web-1/web/0.log": 200, "pods/shop_web-2/web/0.log": 200,
+		"pods/shop_db-1/db/0.log": 403, "pods/other/0.log": 403, "shop_web-9/0.log": 403,
+		"pods/shop_web-link/db/0.log": 403, "pods/shop_web-1/../shop_db-1/db/0.log": 403,
+		"pods/shop_web-*/web/0.log": 404,
+	} {
+		wantCode(t, root+path, do("/api/read?path="+root+path, s, ""), code)
+	}
+	wantCode(t, "download", do("/download/"+root+"pods/shop_web-1/web/0.log", s, ""), 200)
+	wantCode(t, "download, not granted", do("/download/"+root+"pods/shop_db-1/db/0.log", s, ""), 403)
+	for _, url := range []string{
+		"/api/files?path=" + root, "/api/files?path=" + root + "pods", "/api/files?recursive=true&path=" + root,
+		"/api/search?q=P-&path=" + root, "/api/search?q=P-&path=" + root + "pods", "/browse/" + root + "pods",
+	} {
+		w := do(url, s, "")
+		wantCode(t, url, w, 200)
+		b := w.Body.String()
+		if strings.Contains(b, "shop_db") || strings.Contains(b, "other") || strings.Contains(b, "shop_web-9") || strings.Contains(b, "P-DB") {
+			t.Errorf("%s shows too much: %s", url, b)
+		}
+		if !strings.Contains(b, "pods") || (url != "/api/files?path="+root && (!strings.Contains(b, "shop_web-1") || !strings.Contains(b, "shop_web-2"))) {
+			t.Errorf("%s shows too little: %s", url, b)
+		}
+	}
+	// A pod created after the login is covered too.
+	writeLog(t, "pods/shop_web-new/web/0.log", "P-NEW\n")
+	wantCode(t, "new pod", do("/api/read?path="+root+"pods/shop_web-new/web/0.log", s, ""), 200)
+	if b := do("/api/search?q=P-NEW&path="+root, s, "").Body.String(); !strings.Contains(b, "shop_web-new") {
+		t.Errorf("new pod not found: %s", b)
+	}
+}
+
+func TestWildcardGrantLocal(t *testing.T) {
+	reset(t)
+	podLogs(t)
+	checkPodAccess(t, loginAs(t, "local:/pods/shop_web-*"), "")
+	if _, err := parseGrants([]string{"local:/*"}); err == nil {
+		t.Error(`grant "local:/*" accepted`)
+	}
+	// A "*" elsewhere is an ordinary character, as before.
+	s := loginAs(t, "local:/pods/*_web-1")
+	wantCode(t, "star in the middle", do("/api/read?path=pods/shop_web-1/web/0.log", s, ""), 403)
+}
+
+func TestWildcardGrantRemote(t *testing.T) {
+	reset(t)
+	startAgent(t)
+	podLogs(t)
+	checkPodAccess(t, loginAs(t, "web:/pods/shop_web-*"), "web:/")
+
+	s := loginAs(t, "web:/pods/none-*", "web:/gone/x-*", "web:/nginx", "down:/pods/x-*")
+	wantCode(t, "no match yet", do("/api/files?path=web:/pods", s, ""), 200)
+	wantCode(t, "missing parent", do("/api/files?path=web:/gone", s, ""), 200)
+	wantCode(t, "agent down", do("/api/files?path=down:/", s, ""), 502)
+	if b := do("/api/search?q=R-&path=web:/", s, "").Body.String(); !strings.Contains(b, "R-NGINX") || strings.Contains(b, "R-DB") {
+		t.Errorf("plain grant next to wildcards: %s", b)
+	}
+}
+
+func TestWildcardGrantFromGroup(t *testing.T) {
+	acc, err := parseGrants(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset(t)
+	group, err := parseGrants([]string{"local:/team-*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeAccess(acc, group)
+	if !acc.HasSource(localSource) || !acc.Allows(localSource, "team-a/app.log") || acc.Allows(localSource, "tea") {
+		t.Error("wildcard grant of a group not applied")
+	}
+}
+
 // ── Remote agent ─────────────────────────────────────────────────────────────
 
 // startAgent serves the test's log tree as agent "web" (with a nginx and a db
